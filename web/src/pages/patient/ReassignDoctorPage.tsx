@@ -18,7 +18,7 @@ import {
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabaseClient";
 import { logAuditEvent } from "@/lib/auditLog";
-import { createPatientNotification } from "@/lib/notificationService";
+import { createPatientNotification, sendAuthorizedNotification } from "@/lib/notificationService";
 import { getDoctorAvatarUrl } from "@/lib/doctorAvatarService";
 import { formatTime12h, normalizeDayName, timeToMinutes, minutesToTime } from "@/lib/schedulingService";
 
@@ -260,48 +260,68 @@ export default function ReassignDoctorPage() {
           } catch {}
         }
 
-        // 3. Fetch alternate doctors, excluding the declining doctor
+        // 3. Fetch alternate doctors strictly for this clinic via authorized RPC, excluding the declining doctor
         let doctorRows: DoctorItem[] = [];
+        let rpcHandled = false;
+        let rpcBlocked = false;
 
         if (effectiveClinicId) {
           try {
-            const { data: docData } = await supabase
-              .from("clinic_doctor")
-              .select("*")
-              .eq("clinic_id", effectiveClinicId);
-
-            if (Array.isArray(docData) && docData.length > 0) {
-              doctorRows = docData;
+            const { data: rpcDocs, error: rpcErr } = await supabase.rpc("get_available_alternate_doctors", {
+              target_clinic_id: effectiveClinicId,
+              declined_doctor_id: previousDocId || null,
+              target_appointment_id: apptData?.appointment_id || targetId || null,
+            });
+            if (!rpcErr && Array.isArray(rpcDocs)) {
+              doctorRows = rpcDocs;
+              rpcHandled = true;
+            } else if (rpcErr) {
+              const code = String(rpcErr.code || "");
+              const msg = String(rpcErr.message || "");
+              const isMissingRpc =
+                code === "PGRST202" ||
+                code === "42883" ||
+                msg.includes("Could not find the function") ||
+                msg.includes("get_available_alternate_doctors");
+              if (!isMissingRpc) {
+                rpcHandled = true;
+                rpcBlocked = true;
+                if (isMounted) {
+                  setErrorMsg(
+                    msg.replace(/^ERROR:\s*/i, "").replace(/^ERR_[A-Z0-9_]+:\s*/i, "") ||
+                      "This appointment is not eligible for alternate doctor reselection."
+                  );
+                }
+              }
             }
-          } catch (e) {
-            console.warn("[ReassignDoctorPage] clinic_doctor fetch error:", e);
+          } catch {}
+
+          if (!rpcHandled && !rpcBlocked) {
+            try {
+              const { data: docData } = await supabase
+                .from("clinic_doctor")
+                .select("doctor_id, clinic_id, doctor_name, prc_license, photo_url, duty_days, duty_start_time, duty_end_time, duty_schedule, status")
+                .eq("clinic_id", effectiveClinicId);
+
+              if (Array.isArray(docData) && docData.length > 0) {
+                doctorRows = docData;
+              }
+            } catch (e) {
+              console.warn("[ReassignDoctorPage] clinic_doctor fetch error:", e);
+            }
           }
         }
 
-        // Exclude the previous doctor and inactive doctors
+        // Exclude the previous doctor and inactive doctors (strictly within effectiveClinicId)
         let filtered = doctorRows.filter((d) => {
+          const matchClinic = !effectiveClinicId || String(d.clinic_id) === String(effectiveClinicId);
           const isActive = String(d.status || "active").toLowerCase() !== "inactive";
           const isNotPrevious = String(d.doctor_id) !== String(previousDocId);
-          return isActive && isNotPrevious;
+          return matchClinic && isActive && isNotPrevious;
         });
 
-        // If the clinic has only 1 doctor (who was the one that declined), include other active dermatologists in the network
-        if (filtered.length === 0) {
-          try {
-            const { data: allActiveDocs } = await supabase
-              .from("clinic_doctor")
-              .select("*")
-              .neq("status", "inactive")
-              .neq("doctor_id", previousDocId || "");
-
-            if (Array.isArray(allActiveDocs) && allActiveDocs.length > 0) {
-              filtered = allActiveDocs;
-            }
-          } catch {}
-        }
-
-        // Local storage doctor fallback
-        if (filtered.length === 0) {
+        // Local storage doctor fallback (only if RPC was not deployed and strictly scoped to effectiveClinicId)
+        if (!rpcHandled && !rpcBlocked && filtered.length === 0) {
           try {
             const rawDocs = localStorage.getItem("dermai_clinic_doctors");
             if (rawDocs) {
@@ -309,6 +329,7 @@ export default function ReassignDoctorPage() {
               if (Array.isArray(parsed)) {
                 filtered = parsed.filter(
                   (d: any) =>
+                    (!effectiveClinicId || !d.clinic_id || String(d.clinic_id) === String(effectiveClinicId)) &&
                     String(d.status || "active").toLowerCase() !== "inactive" &&
                     String(d.id || d.doctor_id) !== String(previousDocId)
                 );
@@ -489,6 +510,10 @@ export default function ReassignDoctorPage() {
         reassigned_by: "patient",
         previous_doctor_id: appointment.assigned_doctor_id,
         is_paid: true,
+        reselection_status: "reselected",
+        reselection_required: false,
+        doctor_declined: false,
+        workflow_status: "pending_doctor_review",
         appointment_history: [
           ...(Array.isArray(baseQa.appointment_history) ? baseQa.appointment_history : []),
           historyEntry,
@@ -540,19 +565,26 @@ export default function ReassignDoctorPage() {
         throw new Error(updateError.message || "Failed to update appointment record.");
       }
 
-      // 1. Notify the newly assigned doctor
-      if (selectedDoctor.user_id) {
+      // 1. Notify the newly assigned doctor via sendAuthorizedNotification (explicit recipientDoctorId validated server-side)
+      if (selectedDoctor.doctor_id) {
         try {
-          await supabase.from("user_notification").insert({
-            user_id: selectedDoctor.user_id,
+          await sendAuthorizedNotification({
+            recipientDoctorId: selectedDoctor.doctor_id,
             type: "appointment-delegated",
             subtype: "new-consultation",
             title: "New consultation request assigned for review",
             body: `New consultation request assigned for your review from patient ${appointment.patient_name || "Patient"}.`,
-            is_read: false,
+            metadata: {
+              appointment_id: appointment.appointment_id,
+              appointmentId: appointment.appointment_id,
+              clinic_id: appointment.clinic_id || (appointment.clinic as any)?.clinic_id || null,
+              new_doctor_id: selectedDoctor.doctor_id,
+              new_doctor_name: selectedDoctor.doctor_name,
+              idempotency_key: `alt_doc_delegated_${appointment.appointment_id}_${selectedDoctor.doctor_id}`,
+            },
           });
         } catch (notifErr) {
-          console.warn("[ReassignDoctorPage] Doctor notification insert warning:", notifErr);
+          console.warn("[ReassignDoctorPage] Doctor notification dispatch warning:", notifErr);
         }
       }
 
@@ -585,13 +617,12 @@ export default function ReassignDoctorPage() {
           ? `${patientFirstName} ${patientLastName}`
           : (appointment.patient_name || user?.user_metadata?.full_name || "Patient").replace(/^patient\s+/i, "").trim() || "Patient";
         try {
-          await supabase.from("user_notification").insert({
-            user_id: clinicOwnerUserId,
+          await sendAuthorizedNotification({
+            userId: clinicOwnerUserId,
             type: "bookings_and_reselections",
             subtype: "alternate_doctor_selected",
             title: "Alternate Doctor Selected",
             body: `Patient ${cleanPatientName} has selected Dr. ${selectedDoctor.doctor_name} as their alternate doctor.`,
-            is_read: false,
             metadata: {
               category: "bookings_and_reselections",
               type: "bookings_and_reselections",
@@ -605,10 +636,11 @@ export default function ReassignDoctorPage() {
               appointment_id: appointment.appointment_id,
               new_doctor_name: selectedDoctor.doctor_name,
               new_doctor_id: selectedDoctor.doctor_id,
+              idempotency_key: `alt_doc_clinic_${appointment.appointment_id}_${selectedDoctor.doctor_id}_${clinicOwnerUserId}`,
             },
           });
         } catch (clinicNotifErr) {
-          console.warn("[ReassignDoctorPage] Clinic notification insert warning:", clinicNotifErr);
+          console.warn("[ReassignDoctorPage] Clinic notification dispatch warning:", clinicNotifErr);
         }
       }
 

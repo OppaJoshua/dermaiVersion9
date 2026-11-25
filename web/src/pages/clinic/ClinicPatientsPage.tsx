@@ -225,7 +225,7 @@ export default function ClinicPatientsPage() {
           try {
             const { data: docRows } = await supabase
               .from("clinic_doctor")
-              .select("doctor_id, doctor_name, email, photo_url, status")
+              .select("doctor_id, doctor_name, photo_url, status")
               .eq("clinic_id", resolvedClinicId);
 
             if (docRows && docRows.length > 0) {

@@ -1510,8 +1510,6 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       const data = await fetchClinicDoctorRows(supabase, clinicId, user?.id, `
           doctor_id,
           doctor_name,
-          email,
-          contact_number,
           prc_license,
           photo_url,
           user_id,
@@ -1532,6 +1530,25 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
         `);
       if (requestId !== doctorRequestRef.current) return;
       {
+        const contactMap = new Map<string, { email?: string; contact_number?: string; prc_license?: string }>();
+        if (clinicId) {
+          try {
+            const { data: contactRows } = await supabase.rpc(
+              "get_authorized_clinic_doctor_contacts",
+              { p_clinic_id: clinicId }
+            );
+            if (Array.isArray(contactRows)) {
+              contactRows.forEach((row: any) => {
+                if (row?.doctor_id) {
+                  contactMap.set(String(row.doctor_id), row);
+                }
+              });
+            }
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+
         const localPhotoMap = new Map<string, string>();
         try {
           const cached = localStorage.getItem(rosterCacheKey);
@@ -1549,7 +1566,14 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
           }
         } catch { }
 
-        const mapped: DoctorAccount[] = data.map((doc: any) => {
+        const mapped: DoctorAccount[] = data.map((rawDoc: any) => {
+          const contactInfo = contactMap.get(String(rawDoc.doctor_id));
+          const doc = {
+            ...rawDoc,
+            email: contactInfo?.email ?? rawDoc.email ?? "",
+            contact_number: contactInfo?.contact_number ?? rawDoc.contact_number ?? "",
+            prc_license: rawDoc.prc_license || contactInfo?.prc_license || "",
+          };
           const docSpecs: SpecializationOption[] = (doc.doctor_specializations || [])
             .map((ds: any) => ds.specializations)
             .filter(Boolean);
@@ -1846,18 +1870,10 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
         createdDoctorId = newDoc.doctor_id;
       } else {
-        // If RPC succeeded, update phone and photo
+        // If RPC succeeded, update phone and photo without touching schedule fields
         const updatePayload: Record<string, unknown> = {
           contact_number: doctorContact,
           photo_url: uploadedPhotoUrl || null,
-          duty_days: [],
-          duty_schedule: serializeDoctorSchedule({
-            weeklyShifts: {},
-            slotIntervalMinutes: clinicDefaultInterval || undefined,
-            isCustomSchedule: false,
-          }, [], clinicDefaultInterval || undefined),
-          duty_start_time: null,
-          duty_end_time: null,
         };
 
         const updateRes = await supabase

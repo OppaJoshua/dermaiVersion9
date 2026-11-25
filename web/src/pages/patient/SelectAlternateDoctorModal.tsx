@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
 import { logAuditEvent } from "@/utils/auditLogger";
+import { sendAuthorizedNotification } from "@/lib/notificationService";
 import { DoctorAvatar } from "@/components/common/DoctorAvatar";
 import {
   formatTime12h,
@@ -472,25 +473,58 @@ export function SelectAlternateDoctorModal({
           });
         }
 
-        // 4. Query live clinic_doctor belonging strictly to this clinic_id
+        // 4. Query live clinic_doctor belonging strictly to this clinic_id via authorized RPC
         let doctorList: DoctorRow[] = [];
+        let rpcAuthoritativeHandled = false;
+        let rpcEligibilityBlocked = false;
         if (targetClinicId) {
           try {
             const { data: rpcDocs, error: rpcErr } = await supabase.rpc("get_available_alternate_doctors", {
               target_clinic_id: targetClinicId,
               declined_doctor_id: prevDocId || null,
+              target_appointment_id: apptId || null,
             });
-            if (!rpcErr && Array.isArray(rpcDocs) && rpcDocs.length > 0) {
+            if (!rpcErr && Array.isArray(rpcDocs)) {
+              // Authoritative response (including an empty array [] when no alternate doctors exist)
               doctorList = rpcDocs;
+              rpcAuthoritativeHandled = true;
+            } else if (rpcErr) {
+              const code = String(rpcErr.code || "");
+              const msg = String(rpcErr.message || "");
+              const isMissingRpc =
+                code === "PGRST202" ||
+                code === "42883" ||
+                msg.includes("Could not find the function") ||
+                msg.includes("get_available_alternate_doctors");
+              if (!isMissingRpc) {
+                // Fail closed on 42501 / eligibility / expired window / refund errors — never fall back to direct table query
+                rpcAuthoritativeHandled = true;
+                rpcEligibilityBlocked = true;
+                if (isMounted) {
+                  setErrorMsg(
+                    msg.replace(/^ERROR:\s*/i, "").replace(/^ERR_[A-Z0-9_]+:\s*/i, "") ||
+                      "This appointment is not eligible for alternate doctor reselection."
+                  );
+                }
+              }
             }
           } catch { }
 
-          if (doctorList.length === 0) {
+          // Only fall back to non-PII schedule query if the RPC itself is not deployed (PGRST202 / 42883)
+          if (!rpcAuthoritativeHandled && !rpcEligibilityBlocked) {
             let query = supabase
               .from("clinic_doctor")
               .select(`
-                *,
-                user:user_id(avatar_url),
+                doctor_id,
+                clinic_id,
+                doctor_name,
+                prc_license,
+                photo_url,
+                status,
+                duty_days,
+                duty_start_time,
+                duty_end_time,
+                duty_schedule,
                 doctor_specializations (
                   specialization_id,
                   specializations (
@@ -511,7 +545,7 @@ export function SelectAlternateDoctorModal({
             }
           }
 
-          // Fetch doctor_specializations junction records for any doctors that don't have them loaded (e.g. from RPC)
+          // Fetch doctor_specializations junction records for any doctors that don't have them loaded
           if (doctorList.length > 0) {
             const docIdsNeedingSpecs = doctorList
               .filter((d: any) => !Array.isArray(d.doctor_specializations) || d.doctor_specializations.length === 0)
@@ -577,8 +611,8 @@ export function SelectAlternateDoctorModal({
           }
         } catch { }
 
-        // 5. Fallback to localStorage if no doctors found in database
-        if (doctorList.length === 0) {
+        // 5. Fallback to localStorage only if RPC was not deployed and database returned no doctors
+        if (!rpcAuthoritativeHandled && !rpcEligibilityBlocked && doctorList.length === 0) {
           try {
             const rawDocs = localStorage.getItem("dermai_clinic_doctors");
             if (rawDocs) {
@@ -591,7 +625,6 @@ export function SelectAlternateDoctorModal({
                 }).map((d: any) => ({
                   doctor_id: String(d.doctor_id || d.id),
                   clinic_id: String(d.clinic_id || targetClinicId),
-                  user_id: d.user_id || null,
                   doctor_name: d.doctor_name || d.name || "Specialist",
                   prc_license: d.prc_license || d.prcLicense || null,
                   specialization: d.specialization || "Dermatology Specialist",
@@ -1393,31 +1426,26 @@ export function SelectAlternateDoctorModal({
         });
       }
 
-      // 2. Deliver to Doctor Portal: Send notification to public.user_notification for the newly selected doctor
-      let doctorUserId = selectedDoctor.user_id;
-      if (!doctorUserId && selectedDoctor.email) {
+      // 2. Deliver to Doctor Portal: Dispatch authorized notification passing explicit recipientDoctorId (validated & resolved server-side)
+      if (selectedDoctor.doctor_id) {
         try {
-          const { data: userRow } = await supabase
-            .from("user")
-            .select("user_id")
-            .ilike("email", selectedDoctor.email)
-            .maybeSingle();
-          if (userRow?.user_id) doctorUserId = userRow.user_id;
-        } catch { }
-      }
-
-      if (doctorUserId) {
-        try {
-          await supabase.from("user_notification").insert({
-            user_id: doctorUserId,
+          await sendAuthorizedNotification({
+            recipientDoctorId: selectedDoctor.doctor_id,
             type: "appointment-delegated",
             subtype: "new-consultation",
             title: "New consultation request assigned for your review",
             body: `New consultation request assigned for your review from patient ${appointment.patientName || "Patient"}.`,
-            is_read: false,
+            metadata: {
+              appointment_id: appointment.id,
+              appointmentId: appointment.id,
+              clinic_id: targetClinicId || appointment.clinicId || null,
+              new_doctor_id: selectedDoctor.doctor_id,
+              new_doctor_name: selectedDoctor.doctor_name,
+              idempotency_key: `alt_doc_delegated_${appointment.id}_${selectedDoctor.doctor_id}`,
+            },
           });
         } catch (notifErr) {
-          console.warn("[SelectAlternateDoctorModal] Doctor notification insert warning:", notifErr);
+          console.warn("[SelectAlternateDoctorModal] Doctor notification dispatch warning:", notifErr);
         }
       }
 
@@ -1450,13 +1478,12 @@ export function SelectAlternateDoctorModal({
           ? `${patientFirstName} ${patientLastName}`
           : (appointment.patientName || "Patient").replace(/^patient\s+/i, "").trim() || "Patient";
         try {
-          await supabase.from("user_notification").insert({
-            user_id: clinicOwnerUserId,
+          await sendAuthorizedNotification({
+            userId: clinicOwnerUserId,
             type: "bookings_and_reselections",
             subtype: "alternate_doctor_selected",
             title: "Alternate Doctor Selected",
             body: `Patient ${cleanPatientName} has selected Dr. ${selectedDoctor.doctor_name.replace(/^dr\.\s*/i, "")} as their alternate doctor.`,
-            is_read: false,
             metadata: {
               category: "bookings_and_reselections",
               type: "bookings_and_reselections",
@@ -1470,10 +1497,11 @@ export function SelectAlternateDoctorModal({
               appointment_id: appointment.id,
               new_doctor_name: selectedDoctor.doctor_name,
               new_doctor_id: selectedDoctor.doctor_id,
+              idempotency_key: `alt_doc_clinic_${appointment.id}_${selectedDoctor.doctor_id}_${clinicOwnerUserId}`,
             },
           });
         } catch (clinicNotifErr) {
-          console.warn("[SelectAlternateDoctorModal] Clinic notification insert warning:", clinicNotifErr);
+          console.warn("[SelectAlternateDoctorModal] Clinic notification dispatch warning:", clinicNotifErr);
         }
       }
 
@@ -1599,20 +1627,30 @@ export function SelectAlternateDoctorModal({
         throw new Error(updateError.message || "Failed to submit request to clinic.");
       }
 
-      // 2. Notify clinic owner
+      // 2. Notify clinic owner via authorized notification RPC
       const clinicOwnerUserId = clinicData?.owner_user_id;
       if (clinicOwnerUserId) {
         try {
-          await supabase.from("user_notification").insert({
-            user_id: clinicOwnerUserId,
+          await sendAuthorizedNotification({
+            userId: clinicOwnerUserId,
             type: "appointment",
             subtype: "clinic_assignment_requested",
             title: "Doctor Assignment Requested by Patient",
             body: `Patient ${appointment.patientName || "Patient"} requested the clinic to assign an alternate doctor for appointment #${appointment.id.slice(0, 8)}.`,
-            is_read: false,
+            metadata: {
+              appointment_id: appointment.id,
+              appointmentId: appointment.id,
+              clinic_id: appointment.clinicId || clinicData?.clinic_id || null,
+              patient_id: appointment.userId || null,
+              patient_name: appointment.patientName || "Patient",
+              category: "appointment",
+              type: "appointment",
+              subtype: "clinic_assignment_requested",
+              idempotency_key: `clinic_assign_req_${appointment.id}_${clinicOwnerUserId}`,
+            },
           });
         } catch (clinicNotifErr) {
-          console.warn("[SelectAlternateDoctorModal] Clinic notification insert warning:", clinicNotifErr);
+          console.warn("[SelectAlternateDoctorModal] Clinic notification dispatch warning:", clinicNotifErr);
         }
       }
 

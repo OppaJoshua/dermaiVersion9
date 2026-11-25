@@ -772,30 +772,18 @@ export async function softDeleteNotification(
           }
         }
         if (!rpcSucceeded) {
-          const { data: insertedBcast, error: bcastInsertErr } = await supabase
-            .from("user_notification")
-            .insert({
-              user_id: resolvedUserId,
-              title: "Hidden Broadcast",
-              body: "User soft-deleted broadcast",
-              message: "User soft-deleted broadcast",
-              type: "broadcast_hidden",
-              is_read: true,
-              metadata: {
-                ...(metadata || {}),
-                hidden_broadcast_id: rawBId,
-                hidden_synthetic_id: notifId,
-                hidden_aliases: bcastAliases,
-                hidden_at: nowIso,
-                idempotency_key: `hide_broadcast_${rawBId}_${resolvedUserId}`,
-              },
-            })
-            .select("notif_id");
-
-          if ((!bcastInsertErr && Array.isArray(insertedBcast) && insertedBcast.length > 0) || bcastInsertErr?.code === "23505") {
-            broadcastPersisted = true;
-          } else if (bcastInsertErr) {
-            lastDbError = bcastInsertErr.message;
+          // Fallback via authoritative server-side RPC for recording soft-deleted broadcast
+          try {
+            const { error: rpcErr2 } = await supabase.rpc("hide_broadcast_for_user", {
+              p_broadcast_id: rawBId,
+            });
+            if (!rpcErr2) {
+              broadcastPersisted = true;
+            } else {
+              lastDbError = rpcErr2.message;
+            }
+          } catch (err: any) {
+            lastDbError = err?.message || String(err);
           }
         }
       } catch (err: any) {
@@ -878,32 +866,22 @@ export async function softDeleteNotification(
         }
       }
 
-      // Persist recipient-scoped synthetic_hidden marker if row belonged to another user_id
+      // Persist recipient-scoped synthetic_hidden marker via authoritative server-side RPC if row belonged to another user_id
       // (e.g. shared clinic application row in Admin) or has synthetic twin aliases
       if (!rpcHandled && (updatedRowCount === 0 || aliases.length > 1)) {
-        const { data: insertedMarker, error: markerErr } = await supabase
-          .from("user_notification")
-          .insert({
-            user_id: resolvedUserId,
-            title: "Hidden Synthetic",
-            body: "User soft-deleted synthetic notification",
-            message: "User soft-deleted synthetic notification",
-            type: "synthetic_hidden",
-            is_read: true,
-            metadata: {
-              ...(metadata || {}),
-              hidden_synthetic_id: notifId,
-              hidden_aliases: aliases,
-              hidden_at: nowIso,
-              idempotency_key: `hide_synthetic_${notifId}_${resolvedUserId}`,
-            },
-          })
-          .select("notif_id");
-
-        if ((!markerErr && Array.isArray(insertedMarker) && insertedMarker.length > 0) || markerErr?.code === "23505") {
-          uuidPersisted = true;
-        } else if (markerErr) {
-          lastDbError = markerErr.message;
+        try {
+          const { error: markerErr } = await supabase.rpc("record_hidden_notification_marker", {
+            p_hidden_id: notifId,
+            p_aliases: aliases,
+            p_metadata: metadata || {},
+          });
+          if (!markerErr) {
+            uuidPersisted = true;
+          } else {
+            lastDbError = markerErr.message;
+          }
+        } catch (err: any) {
+          lastDbError = err?.message || String(err);
         }
       }
     } catch (err: any) {
@@ -921,32 +899,18 @@ export async function softDeleteNotification(
     return { success: true };
   }
 
-  // 4. Synthetic notification fallback (cross-device sync marker)
+  // 4. Synthetic notification fallback (cross-device sync marker via server-side RPC)
   try {
-    const markerPayload: any = {
-      user_id: resolvedUserId,
-      title: "Hidden Synthetic",
-      body: "User soft-deleted synthetic notification",
-      message: "User soft-deleted synthetic notification",
-      type: "synthetic_hidden",
-      is_read: true,
-      metadata: {
-        ...(metadata || {}),
-        hidden_synthetic_id: notifId,
-        hidden_aliases: aliases,
-        hidden_at: nowIso,
-        idempotency_key: `hide_synthetic_${notifId}_${resolvedUserId}`,
-      },
-    };
-    const { data: insertedRows, error: insertErr } = await supabase
-      .from("user_notification")
-      .insert(markerPayload)
-      .select("notif_id");
+    const { error: insertErr } = await supabase.rpc("record_hidden_notification_marker", {
+      p_hidden_id: notifId,
+      p_aliases: aliases,
+      p_metadata: metadata || {},
+    });
 
-    if ((!insertErr && Array.isArray(insertedRows) && insertedRows.length > 0) || insertErr?.code === "23505") {
+    if (!insertErr) {
       return { success: true };
     }
-    lastDbError = insertErr?.message || "Failed to persist synthetic notification deletion (0 rows affected).";
+    lastDbError = insertErr.message;
   } catch (err: any) {
     lastDbError = err?.message || String(err);
   }
@@ -2092,7 +2056,7 @@ export async function fetchPatientNotifications(userId: string): Promise<Notific
  * - Broadcasts for medical staff
  * ----------------------------------------------------------------------------
  */
-export async function fetchDoctorNotifications(userId: string, userEmail?: string, limit: number = 100): Promise<NotificationItem[]> {
+export async function fetchDoctorNotifications(userId: string, _userEmail?: string, limit: number = 100): Promise<NotificationItem[]> {
   if (!userId) return [];
   const readSet = getReadIds("doctor", userId);
   const hiddenSet = getHiddenIds("doctor", userId);
@@ -2111,13 +2075,12 @@ export async function fetchDoctorNotifications(userId: string, userEmail?: strin
 
     const { data: docRecords } = await supabase
       .from("clinic_doctor")
-      .select("doctor_id, doctor_name, clinic_id, email, user_id, clinic:clinic_id(name, logo_url)");
+      .select("doctor_id, doctor_name, clinic_id, user_id, clinic:clinic_id(name, logo_url)");
 
     let currentClinicName = "Clinic";
     (docRecords || []).forEach((d: any) => {
       const matchUserId = d.user_id && d.user_id === userId;
-      const matchEmail = userEmail && d.email && d.email.toLowerCase() === userEmail.toLowerCase();
-      if (matchUserId || matchEmail) {
+      if (matchUserId) {
         if (d.doctor_id) docIds.push(d.doctor_id);
         if (d.clinic_id) branchClinicIds.push(d.clinic_id);
         const cObj = Array.isArray(d.clinic) ? d.clinic[0] : d.clinic;
@@ -3153,7 +3116,7 @@ export async function fetchClinicNotifications(
     // doctor-action notifications resolve real doctor full names and avatar_url images
     try {
       const [{ data: allDoctors }, { data: allUsers }] = await Promise.all([
-        supabase.from("clinic_doctor").select("doctor_id, user_id, email, doctor_name, photo_url, clinic_id"),
+        supabase.from("clinic_doctor").select("doctor_id, user_id, doctor_name, photo_url, clinic_id"),
         supabase.from("user").select("user_id, full_name, email, role, avatar_url"),
       ]);
 
@@ -4226,7 +4189,7 @@ export async function fetchAdminNotifications(userId?: string): Promise<Notifica
     // 0. Pre-load clinics, doctors, and users to resolve real avatars (logos, photos, user avatars)
     const [{ data: allClinics }, { data: allDoctors }, { data: allUsers }] = await Promise.all([
       supabase.from("clinic").select("clinic_id, name, logo_url, owner_user_id, email"),
-      supabase.from("clinic_doctor").select("doctor_id, doctor_name, photo_url, user_id, email"),
+      supabase.from("clinic_doctor").select("doctor_id, doctor_name, photo_url, user_id"),
       supabase.from("user").select("user_id, full_name, email, role, avatar_url"),
     ]);
 
@@ -5570,106 +5533,98 @@ export function useNotifications(
 const sentAuthorizedIdempotencyKeys = new Set<string>();
 
 export async function sendAuthorizedNotification(params: {
-  userId: string;
+  userId?: string | null;
+  recipientDoctorId?: string | null;
   title: string;
   body: string;
   type: string;
   subtype?: string | null;
   metadata?: Record<string, any>;
 }): Promise<{ success: boolean; notifId?: string; error?: string }> {
-  const { userId, title, body, type, subtype, metadata } = params;
-  if (!userId) return { success: false, error: "Missing recipient user ID" };
+  const { userId, recipientDoctorId, title, body, type, subtype, metadata } = params;
+  const cleanUserId = typeof userId === "string" ? userId.trim() : "";
+  const cleanDoctorId = typeof recipientDoctorId === "string" ? recipientDoctorId.trim() : "";
 
+  if (!cleanUserId && !cleanDoctorId) {
+    return { success: false, error: "Missing recipient user ID or doctor affiliation ID" };
+  }
+  if (cleanUserId && cleanDoctorId) {
+    return { success: false, error: "Specify either userId or recipientDoctorId, not both" };
+  }
+
+  const targetKey = cleanDoctorId ? `doctor:${cleanDoctorId}` : cleanUserId;
   const finalMetadata = {
     ...metadata,
     ...(metadata?.idempotency_key
       ? {}
       : metadata?.appointment_id
-      ? { idempotency_key: `notif_${metadata.appointment_id}_${type}_${subtype || "default"}_${userId}` }
+      ? { idempotency_key: `notif_${metadata.appointment_id}_${type}_${subtype || "default"}_${targetKey}` }
       : {}),
   };
 
   const idemKey = finalMetadata.idempotency_key ? String(finalMetadata.idempotency_key) : "";
-  if (idemKey && sentAuthorizedIdempotencyKeys.has(`${userId}:${idemKey}`)) {
+  if (idemKey && sentAuthorizedIdempotencyKeys.has(`${targetKey}:${idemKey}`)) {
     return { success: true };
   }
 
-  // 1. Authorized server-side RPC under Phase A deployment
-  if (isPhaseAMigrationDeployed() && isPhaseADatabaseRpcDeployed()) {
+  // 1. Authorized server-side RPC (validates appointment & affiliation before resolving doctor_id -> user_id)
+  if (phaseARpcSupported !== false) {
     try {
-      const { data, error } = await supabase.rpc("dispatch_authorized_notification", {
-        p_recipient_user_id: userId,
+      const rpcParams: Record<string, any> = {
+        p_recipient_user_id: cleanUserId || null,
         p_title: title,
         p_message: body,
         p_type: type,
         p_subtype: subtype || null,
         p_metadata: finalMetadata,
-      });
+      };
+      if (cleanDoctorId) {
+        rpcParams.p_recipient_doctor_id = cleanDoctorId;
+      }
 
-      if (!error && data) {
-        if (idemKey) sentAuthorizedIdempotencyKeys.add(`${userId}:${idemKey}`);
+      const { data, error } = await supabase.rpc("dispatch_authorized_notification", rpcParams);
+
+      if (!error) {
+        if (idemKey) sentAuthorizedIdempotencyKeys.add(`${targetKey}:${idemKey}`);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("dermai_notifications_updated"));
         }
-        return { success: true, notifId: data };
+        return { success: true, notifId: data || undefined };
       }
-      if (error) {
-        if (error.code === "PGRST202" || error.code === "42883") {
-          markPhaseARpcUnsupported();
+
+      if (error.code === "PGRST202" || error.code === "42883") {
+        markPhaseARpcUnsupported();
+        // Never reinterpret a doctor-affiliation ID as a user_id when the RPC is missing
+        if (cleanDoctorId) {
+          console.warn("[sendAuthorizedNotification] RPC missing for doctor-affiliation recipient:", error.message);
+          return {
+            success: false,
+            error: error.message || "Authorized notification RPC is required for doctor-affiliation recipients",
+          };
         }
+      } else {
         console.warn("[sendAuthorizedNotification] RPC notice:", error.message);
+        return { success: false, error: error.message };
       }
     } catch (rpcErr: any) {
-      console.warn("[sendAuthorizedNotification] RPC exception:", rpcErr?.message || rpcErr);
+      // Fail closed on network/runtime exceptions — never fall through to direct user_notification insert
+      const errMsg = rpcErr?.message || String(rpcErr);
+      console.warn("[sendAuthorizedNotification] RPC exception:", errMsg);
+      return { success: false, error: errMsg };
     }
+  } else if (cleanDoctorId) {
+    // Never reinterpret a doctor-affiliation ID as a user_id when Phase A RPC is marked unsupported
+    return {
+      success: false,
+      error: "Authorized notification RPC is required for doctor-affiliation recipients",
+    };
   }
 
-  // 2. Direct insert fallback (with idempotency pre-check to prevent duplicate rows on unmigrated DB)
-  try {
-    if (idemKey) {
-      try {
-        const { data: existingRows } = await supabase
-          .from("user_notification")
-          .select("notif_id")
-          .eq("user_id", userId)
-          .eq("metadata->>idempotency_key", idemKey)
-          .limit(1);
-        if (Array.isArray(existingRows) && existingRows.length > 0 && existingRows[0]?.notif_id) {
-          sentAuthorizedIdempotencyKeys.add(`${userId}:${idemKey}`);
-          return { success: true, notifId: existingRows[0].notif_id };
-        }
-      } catch {}
-    }
-
-    const { data, error } = await supabase
-      .from("user_notification")
-      .insert({
-        user_id: userId,
-        type,
-        subtype: subtype || null,
-        title,
-        body,
-        message: body,
-        is_read: false,
-        metadata: Object.keys(finalMetadata).length > 0 ? finalMetadata : null,
-      })
-      .select("notif_id")
-      .maybeSingle();
-
-    if (error) {
-      console.warn("[sendAuthorizedNotification] Direct insert warning:", error.message);
-      return { success: false, error: error.message };
-    }
-
-    if (idemKey) sentAuthorizedIdempotencyKeys.add(`${userId}:${idemKey}`);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("dermai_notifications_updated"));
-    }
-    return { success: true, notifId: data?.notif_id };
-  } catch (err: any) {
-    console.warn("[sendAuthorizedNotification] Fallback error:", err?.message || err);
-    return { success: false, error: err?.message || String(err) };
-  }
+  // 2. Fail closed if the RPC was rejected or is unsupported — direct table insert is strictly revoked under RLS lockdown
+  return {
+    success: false,
+    error: "Authorized notification dispatch failed or RPC not available",
+  };
 }
 
 /**
@@ -5722,102 +5677,64 @@ export async function createDoctorAppointmentNotification(input: DoctorAppointme
   if (!clinicId || !patientId || !appointmentId) return false;
 
   try {
-    const targetUserIds = new Set<string>();
+    let resolvedUserId: string | null = null;
+    let resolvedDoctorId: string | null = null;
 
-    // 1. Resolve specific doctor's user_id if doctorId provided
+    // 1. Resolve specific doctor's user_id or doctor_id if doctorId provided
     if (doctorId) {
       const { data: docRecords } = await supabase
         .from("clinic_doctor")
         .select("user_id, doctor_id")
+        .eq("clinic_id", clinicId)
         .or(`doctor_id.eq.${doctorId},user_id.eq.${doctorId}`);
 
-      (docRecords || []).forEach((d: any) => {
-        if (d.user_id) targetUserIds.add(d.user_id);
-      });
+      for (const d of (docRecords || []) as any[]) {
+        if (d.doctor_id && String(d.doctor_id) === String(doctorId)) {
+          resolvedDoctorId = String(d.doctor_id);
+        } else if (d.user_id && String(d.user_id) === String(doctorId)) {
+          resolvedUserId = String(d.user_id);
+        }
+      }
 
-      // Fallback: if doctorId looks like a UUID (auth.users id), add it directly
-      if (targetUserIds.size === 0 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(doctorId)) {
-        targetUserIds.add(doctorId);
+      if (!resolvedDoctorId && !resolvedUserId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(doctorId)) {
+        resolvedDoctorId = doctorId;
       }
     }
 
-    // 2. If no specific doctor found, notify active doctors associated with this clinic
-    if (targetUserIds.size === 0) {
-      const { data: clinicDocs } = await supabase
-        .from("clinic_doctor")
-        .select("user_id")
-        .eq("clinic_id", clinicId)
-        .ilike("status", "active");
-
-      (clinicDocs || []).forEach((d: any) => {
-        if (d.user_id) targetUserIds.add(d.user_id);
-      });
-    }
-
-    if (targetUserIds.size === 0) return false;
+    if (!resolvedDoctorId && !resolvedUserId) return false;
 
     const navLink = `/doctor/clinics/${clinicId}/patients/${patientId}?appointmentId=${appointmentId}`;
     const scheduleStr = scheduledDate ? ` on ${scheduledDate}${scheduledTime ? ` at ${scheduledTime}` : ""}` : "";
     const typeLabel = consultationType || "consultation";
+    const targetIdentifier = resolvedDoctorId || resolvedUserId!;
 
-    const targetArray = Array.from(targetUserIds);
-
-    // Idempotency check: avoid inserting duplicate review notifications for the same appointment and doctor
-    let alreadyNotified = new Set<string>();
-    try {
-      const { data: existingNotifs } = await supabase
-        .from("user_notification")
-        .select("user_id, metadata, title, type")
-        .in("user_id", targetArray)
-        .or("type.eq.appointment_request,type.eq.appointment-request,title.ilike.%Review%");
-
-      (existingNotifs || []).forEach((en: any) => {
-        const metaApptId = en.metadata?.appointment_id || en.metadata?.appointmentId;
-        if (metaApptId === appointmentId) {
-          alreadyNotified.add(en.user_id);
-        }
-      });
-    } catch {}
-
-    const rows = targetArray
-      .filter((uid) => !alreadyNotified.has(uid))
-      .map((uid) => ({
-        user_id: uid,
+    const res = await sendAuthorizedNotification({
+      ...(resolvedDoctorId ? { recipientDoctorId: resolvedDoctorId } : { userId: resolvedUserId }),
+      title: "To Review New Appointment",
+      body: "A new paid patient appointment has been assigned to you for review.",
+      type: "appointment_request",
+      subtype: "appointment_request",
+      metadata: {
+        clinic_id: clinicId,
+        clinicId: clinicId,
+        clinic_name: clinicName || "Clinic",
+        branch_name: clinicName || "Clinic",
+        patient_id: patientId,
+        patientId: patientId,
+        patient_name: patientName,
+        consultation_type: typeLabel,
+        schedule_info: scheduleStr,
+        appointment_id: appointmentId,
+        appointmentId: appointmentId,
+        category: "appointment",
         type: "appointment_request",
-        subtype: "appointment_request",
-        title: "To Review New Appointment",
-        body: "A new paid patient appointment has been assigned to you for review.",
-        is_read: false,
-        metadata: {
-          clinic_id: clinicId,
-          clinicId: clinicId,
-          clinic_name: clinicName || "Clinic",
-          branch_name: clinicName || "Clinic",
-          patient_id: patientId,
-          patientId: patientId,
-          patient_name: patientName,
-          consultation_type: typeLabel,
-          schedule_info: scheduleStr,
-          appointment_id: appointmentId,
-          appointmentId: appointmentId,
-          category: "appointment",
-          type: "appointment_request",
-          link: navLink,
-          idempotency_key: `doc_appt_req_${appointmentId}_${uid}`,
-        },
-      }));
+        link: navLink,
+        idempotency_key: `doc_appt_req_${appointmentId}_${targetIdentifier}`,
+      },
+    });
 
-    if (rows.length > 0) {
-      for (const row of rows) {
-        await sendAuthorizedNotification({
-          userId: row.user_id,
-          title: row.title,
-          body: row.body,
-          type: row.type,
-          subtype: row.subtype,
-          metadata: row.metadata,
-        });
-      }
+    if (!res.success) {
+      return false;
     }
 
     window.dispatchEvent(new CustomEvent("dermai_notifications_updated"));
@@ -5972,12 +5889,15 @@ export async function ensureUpcomingAppointmentReminders(
     const clinicId = appt.clinic_id;
     const patientName = appt.patient_name || appt.user?.full_name || "Patient";
     const patientUserId = appt.user_id || appt.userId;
-    const doctorUserId = appt.assigned_doctor_user_id || appt.assigned_doctor_id || appt.doctor_id;
+    const doctorUserId = appt.assigned_doctor_user_id;
+    const doctorAffiliationId = appt.assigned_doctor_id || appt.doctor_id;
     const timeStr = appt.time ? ` at ${appt.time}` : "";
 
-    if (doctorUserId && (!currentUserId || doctorUserId === currentUserId)) {
+    if (currentUserId) {
+      if (doctorUserId && doctorUserId !== currentUserId) continue;
+      const reminderTargetKey = currentUserId;
       sendAuthorizedNotification({
-        userId: doctorUserId,
+        userId: currentUserId,
         type: "appointment-reminder",
         subtype: "reminder_24h",
         title: "Upcoming Consultation Reminder",
@@ -5992,7 +5912,28 @@ export async function ensureUpcomingAppointmentReminders(
           category: "appointment",
           link: "/doctor/scheduled",
           occurrence: occurrenceKey,
-          idempotency_key: `doc_reminder_${apptId}_${occurrenceKey}_${doctorUserId}`,
+          idempotency_key: `doc_reminder_${apptId}_${occurrenceKey}_${reminderTargetKey}`,
+        },
+      }).catch(() => {});
+    } else if (doctorUserId || doctorAffiliationId) {
+      const reminderTargetKey = doctorUserId || doctorAffiliationId;
+      sendAuthorizedNotification({
+        ...(doctorUserId ? { userId: doctorUserId } : { recipientDoctorId: doctorAffiliationId }),
+        type: "appointment-reminder",
+        subtype: "reminder_24h",
+        title: "Upcoming Consultation Reminder",
+        body: `Reminder: Consultation with ${patientName} is scheduled for ${appt.date}${timeStr} at ${clinicName}.`,
+        metadata: {
+          appointment_id: apptId,
+          appointmentId: apptId,
+          clinic_id: clinicId,
+          clinic_name: clinicName,
+          patient_id: patientUserId,
+          patient_name: patientName,
+          category: "appointment",
+          link: "/doctor/scheduled",
+          occurrence: occurrenceKey,
+          idempotency_key: `doc_reminder_${apptId}_${occurrenceKey}_${reminderTargetKey}`,
         },
       }).catch(() => {});
     }
@@ -6243,34 +6184,19 @@ export async function dispatchAdminBroadcastNotification(params: {
 
   const broadcastId = bcastRow.broadcast_id;
 
-  // 2. Dynamically resolve recipient user IDs
-  const recipientIds = await resolveActiveAudienceUserIds(dbAudience);
-
-  // 3. Batch insert into public.user_notification
-  if (recipientIds.length > 0) {
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < recipientIds.length; i += BATCH_SIZE) {
-      const chunk = recipientIds.slice(i, i + BATCH_SIZE);
-      const rows = chunk.map((uid) => ({
-        user_id: uid,
-        type: "broadcast",
-        subtype: "admin_announcement",
-        title: params.title.trim(),
-        body: params.message.trim(),
-        is_read: false,
-        metadata: {
-          broadcast_id: broadcastId,
-          sender_name: "Platform Administrator",
-          audience: dbAudience,
-          priority: "normal",
-          idempotency_key: `broadcast_${broadcastId}_${uid}`,
-        },
-      }));
-      const { error: insErr } = await supabase.from("user_notification").insert(rows);
-      if (insErr) {
-        console.warn("[dispatchAdminBroadcastNotification] Batch insert error:", insErr);
-      }
+  // 2. Server-Side Batch Fan-Out via authoritative RPC
+  let fanoutCount = 0;
+  try {
+    const { data: countResult, error: rpcErr } = await supabase.rpc("dispatch_admin_broadcast", {
+      p_broadcast_id: broadcastId,
+    });
+    if (!rpcErr && typeof countResult === "number") {
+      fanoutCount = countResult;
+    } else if (rpcErr) {
+      console.warn("[dispatchAdminBroadcastNotification] Fan-out RPC error:", rpcErr.message);
     }
+  } catch (err: any) {
+    console.warn("[dispatchAdminBroadcastNotification] Fan-out RPC exception:", err?.message || err);
   }
 
   // 4. Central Audit Logging
@@ -6280,12 +6206,12 @@ export async function dispatchAdminBroadcastNotification(params: {
       category: "System",
       action: "Broadcast Announcement Created",
       target: `Audience: ${dbAudience}`,
-      details: `Admin published broadcast announcement "${params.title.trim()}" to ${dbAudience} (${recipientIds.length} active users notified).`,
+      details: `Admin published broadcast announcement "${params.title.trim()}" to ${dbAudience} (${fanoutCount} active users notified).`,
       metadata: {
         broadcast_id: broadcastId,
         title: params.title.trim(),
         audience: dbAudience,
-        recipient_count: recipientIds.length,
+        recipient_count: fanoutCount,
       },
     });
   } catch (auditErr) {
@@ -6298,7 +6224,7 @@ export async function dispatchAdminBroadcastNotification(params: {
     window.dispatchEvent(new Event("storage"));
   }
 
-  return { broadcastId, recipientCount: recipientIds.length };
+  return { broadcastId, recipientCount: fanoutCount };
 }
 
 /**
@@ -6345,35 +6271,21 @@ export async function dispatchSystemMaintenanceAlert(params: {
     console.warn("[dispatchSystemMaintenanceAlert] Broadcast record insert warning:", bcastErr);
   }
 
-  // 2. Dynamically resolve all active users (Patients, Clinics, Doctors)
-  const recipientIds = await resolveActiveAudienceUserIds("all");
-
-  // 3. Batch insert high-priority user_notification records
-  if (recipientIds.length > 0) {
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < recipientIds.length; i += BATCH_SIZE) {
-      const chunk = recipientIds.slice(i, i + BATCH_SIZE);
-      const rows = chunk.map((uid) => ({
-        user_id: uid,
-        type: "system",
-        subtype: "maintenance_alert",
-        title: "System Maintenance Notice",
-        body: dynamicBody,
-        is_read: false,
-        metadata: {
-          priority: "high",
-          level: "warning",
-          sender_name: "Platform Administrator",
-          scheduled_window: params.scheduledWindow,
-          estimated_downtime: params.estimatedDowntime,
-          idempotency_key: `maint_${params.scheduledWindow}_${uid}`,
-        },
-      }));
-      const { error: insErr } = await supabase.from("user_notification").insert(rows);
-      if (insErr) {
-        console.warn("[dispatchSystemMaintenanceAlert] Batch insert error:", insErr);
-      }
+  // 2. Server-side batch fan-out via authoritative RPC
+  let maintenanceCount = 0;
+  try {
+    const { data: countResult, error: rpcErr } = await supabase.rpc("dispatch_maintenance_alert", {
+      p_scheduled_window: params.scheduledWindow,
+      p_estimated_downtime: params.estimatedDowntime,
+      p_instructions: params.instructions || null,
+    });
+    if (!rpcErr && typeof countResult === "number") {
+      maintenanceCount = countResult;
+    } else if (rpcErr) {
+      console.warn("[dispatchSystemMaintenanceAlert] Alert fanout RPC error:", rpcErr.message);
     }
+  } catch (err: any) {
+    console.warn("[dispatchSystemMaintenanceAlert] Alert fanout RPC exception:", err?.message || err);
   }
 
   // 4. Central Audit Logging
@@ -6383,11 +6295,11 @@ export async function dispatchSystemMaintenanceAlert(params: {
       category: "System",
       action: "Maintenance Mode Enabled",
       target: "Platform Maintenance",
-      details: `System maintenance mode enabled. Scheduled window: ${params.scheduledWindow}. Estimated downtime: ${params.estimatedDowntime}. High-priority alert sent to ${recipientIds.length} active users.`,
+      details: `System maintenance mode enabled. Scheduled window: ${params.scheduledWindow}. Estimated downtime: ${params.estimatedDowntime}. High-priority alert sent to ${maintenanceCount} active users.`,
       metadata: {
         scheduled_window: params.scheduledWindow,
         estimated_downtime: params.estimatedDowntime,
-        recipient_count: recipientIds.length,
+        recipient_count: maintenanceCount,
       },
     });
   } catch (auditErr) {
@@ -6400,7 +6312,7 @@ export async function dispatchSystemMaintenanceAlert(params: {
     window.dispatchEvent(new Event("storage"));
   }
 
-  return { recipientCount: recipientIds.length };
+  return { recipientCount: maintenanceCount };
 }
 /**
  * Dispatch real-time admin notification when a new clinic registers / applies

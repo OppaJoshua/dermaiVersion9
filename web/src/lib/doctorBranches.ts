@@ -31,7 +31,7 @@ function resolveClinicLogoUrl(client: SupabaseClient, value?: string | null): st
 export async function fetchDoctorBranches(client: SupabaseClient, userId?: string): Promise<DoctorAffiliatedClinic[]> {
   if (!userId) return [];
   let { data, error } = await client.from("clinic_doctor")
-    .select("doctor_id, doctor_name, clinic_id, status, photo_url, email, prc_license, contact_number, clinic:clinic_id(clinic_id, name, address, status, logo_url), doctor_specializations(specialization_id, specializations(id, name))")
+    .select("doctor_id, doctor_name, clinic_id, status, photo_url, prc_license, clinic:clinic_id(clinic_id, name, address, status, logo_url), doctor_specializations(specialization_id, specializations(id, name))")
     .eq("user_id", userId)
     .ilike("status", "active")
     .order("created_at", { ascending: true }).order("doctor_id");
@@ -46,10 +46,27 @@ export async function fetchDoctorBranches(client: SupabaseClient, userId?: strin
     data = fallback.data as any;
   }
 
+  const contactsByDoctorId = new Map<string, { email?: string; contact_number?: string; prc_license?: string }>();
+  try {
+    if (typeof (client as any).rpc === "function") {
+      const { data: contactRows } = await client.rpc("get_authorized_clinic_doctor_contacts");
+      if (Array.isArray(contactRows)) {
+        for (const row of contactRows) {
+          if (row?.doctor_id) {
+            contactsByDoctorId.set(String(row.doctor_id), row);
+          }
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback when RPC is unavailable in mock test clients
+  }
+
   const branches = new Map<string, DoctorAffiliatedClinic>();
   for (const record of (data || []) as any[]) {
     const clinic = Array.isArray(record.clinic) ? record.clinic[0] : record.clinic;
     if (!record.clinic_id || !clinic || branches.has(record.clinic_id)) continue;
+    const contactInfo = contactsByDoctorId.get(String(record.doctor_id));
     const rawSpecs = Array.isArray(record.doctor_specializations) ? record.doctor_specializations : [];
     const parsedSpecs = Array.from(
       new Set<string>(
@@ -63,14 +80,17 @@ export async function fetchDoctorBranches(client: SupabaseClient, userId?: strin
           .filter(Boolean)
       )
     );
+    const resolvedEmail = contactInfo?.email ?? record.email;
+    const resolvedPrc = record.prc_license ?? contactInfo?.prc_license;
+    const resolvedContact = contactInfo?.contact_number ?? record.contact_number;
     branches.set(record.clinic_id, {
       doctor_id: record.doctor_id,
       doctor_name: record.doctor_name || "",
       clinic_id: record.clinic_id,
       photo_url: record.photo_url || "",
-      email: typeof record.email === "string" ? record.email.trim() : "",
-      prc_license: typeof record.prc_license === "string" ? record.prc_license.trim() : "",
-      contact_number: typeof record.contact_number === "string" ? record.contact_number.trim() : "",
+      email: typeof resolvedEmail === "string" ? resolvedEmail.trim() : "",
+      prc_license: typeof resolvedPrc === "string" ? resolvedPrc.trim() : "",
+      contact_number: typeof resolvedContact === "string" ? resolvedContact.trim() : "",
       specializations: parsedSpecs,
       clinic: {
         clinic_id: clinic.clinic_id,

@@ -389,7 +389,6 @@ export default function ClinicAppointmentsPage() {
         .select(`
           doctor_id,
           doctor_name,
-          email,
           photo_url,
           user_id,
           status,

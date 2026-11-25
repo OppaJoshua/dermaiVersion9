@@ -544,7 +544,7 @@ export default function ClinicSettingsPage() {
           if (dbClinic.clinic_id) {
             const { data: rawDocList } = await supabase
               .from("clinic_doctor")
-              .select("doctor_id, doctor_name, email, status, duty_schedule, duty_days, duty_start_time, duty_end_time, doctor_specializations ( specialization_id, specializations ( id, name ) )")
+              .select("doctor_id, doctor_name, status, duty_schedule, duty_days, duty_start_time, duty_end_time, doctor_specializations ( specialization_id, specializations ( id, name ) )")
               .eq("clinic_id", dbClinic.clinic_id)
               .neq("status", "Inactive");
 

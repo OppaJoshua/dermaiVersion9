@@ -323,9 +323,7 @@ export default function DoctorSettingsPage() {
             .select(`
               doctor_id,
               doctor_name,
-              email,
               prc_license,
-              contact_number,
               photo_url,
               clinic:clinic_id ( name ),
               doctor_specializations (
@@ -353,9 +351,7 @@ export default function DoctorSettingsPage() {
             .select(`
               doctor_id,
               doctor_name,
-              email,
               prc_license,
-              contact_number,
               photo_url,
               clinic:clinic_id ( name ),
               doctor_specializations (
@@ -372,6 +368,29 @@ export default function DoctorSettingsPage() {
 
           if (docs && docs.length > 0) {
             docFound = docs[0];
+          }
+        }
+
+        if (docFound?.doctor_id) {
+          try {
+            const { data: contactRows } = await supabase.rpc(
+              "get_authorized_clinic_doctor_contacts",
+              {
+                p_clinic_id: activeClinicId || null,
+                p_doctor_id: docFound.doctor_id,
+              }
+            );
+            const contactRow = Array.isArray(contactRows) ? contactRows[0] : null;
+            if (contactRow) {
+              docFound = {
+                ...docFound,
+                email: contactRow.email ?? docFound.email,
+                contact_number: contactRow.contact_number ?? docFound.contact_number,
+                prc_license: docFound.prc_license || contactRow.prc_license,
+              };
+            }
+          } catch {
+            // Non-fatal if contact RPC fails
           }
         }
       } catch (err) {

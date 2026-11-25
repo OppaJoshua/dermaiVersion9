@@ -368,13 +368,12 @@ export async function getHelpdeskTicketsAsync(
       try {
         const { data: docsData } = await supabase
           .from("clinic_doctor")
-          .select("doctor_id, user_id, email, photo_url");
+          .select("doctor_id, user_id, photo_url");
 
         if (docsData) {
           docsData.forEach((d: any) => {
             if (d.photo_url) {
               if (d.user_id) doctorPhotoMap.set(d.user_id, d.photo_url);
-              if (d.email) doctorPhotoMap.set(d.email.toLowerCase().trim(), d.photo_url);
             }
           });
         }
@@ -728,15 +727,13 @@ export async function updateHelpdeskTicketStatus(
     }
   }
 
-  const effectiveSubject = ticketSubject || "Support Ticket";
-
   // Central audit log: action: 'Ticket Status Updated', category: 'System', target: 'Ticket #' + ticket_id, details: 'Status changed to ' + newStatus
   logAuditEvent({
     role: "admin",
     category: "System",
     action: "Ticket Status Updated",
     target: `Ticket #${id}`,
-    details: `Status changed to ${normalizedStatus}`,
+    details: `Status changed to ${normalizedStatus} ('${ticketSubject || "Support Ticket"}')`,
     metadata: {
       ticketId: id,
       newStatus: normalizedStatus,
@@ -752,31 +749,15 @@ export async function updateHelpdeskTicketStatus(
         : undefined;
       const isStatusTransition = !prev || prev !== normalizedStatus;
 
-      if (normalizedStatus === "in_progress" && (isStatusTransition || !prev)) {
-        const notifPayload = {
-          user_id: recipientUserId,
-          type: "support_ticket",
-          subtype: "ticket_in_progress",
-          title: "Support Ticket In Progress",
-          body: `Your support ticket #${ticketId} ('${effectiveSubject}') is now being processed by our support team.`,
-          is_read: false,
-        };
-        const { error: notifErr } = await supabase.from("user_notification").insert(notifPayload);
+      if ((normalizedStatus === "in_progress" && (isStatusTransition || !prev)) ||
+          (normalizedStatus === "resolved" && (isStatusTransition || response || !prev))) {
+        // Dispatch via authoritative server-side RPC (validates admin caller & ticket ownership)
+        const { error: notifErr } = await supabase.rpc("notify_support_ticket_status", {
+          p_ticket_id: ticketId,
+          p_status: normalizedStatus,
+        });
         if (notifErr) {
-          console.warn("[store] Failed to insert in_progress notification:", notifErr.message);
-        }
-      } else if (normalizedStatus === "resolved" && (isStatusTransition || response || !prev)) {
-        const notifPayload = {
-          user_id: recipientUserId,
-          type: "support_ticket",
-          subtype: "ticket_resolved",
-          title: "Support Ticket Resolved",
-          body: `Your support ticket #${ticketId} ('${effectiveSubject}') has been resolved.`,
-          is_read: false,
-        };
-        const { error: notifErr } = await supabase.from("user_notification").insert(notifPayload);
-        if (notifErr) {
-          console.warn("[store] Failed to insert resolved notification:", notifErr.message);
+          console.warn("[store] Failed to dispatch ticket notification via RPC:", notifErr.message);
         }
       }
     } catch (notifErr) {

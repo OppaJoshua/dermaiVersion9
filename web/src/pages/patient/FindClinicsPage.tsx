@@ -725,7 +725,7 @@ export default function FindClinicsPage() {
                     const photosMap = new Map<string, string[]>();
 
                     const [docRes, srvRes, hrsRes, photoRes] = await Promise.allSettled([
-                        supabase.from("clinic_doctor").select("*").in("clinic_id", clinicIds),
+                        supabase.from("clinic_doctor").select("doctor_id, clinic_id, doctor_name, photo_url, status, duty_days, duty_start_time, duty_end_time, duty_schedule").in("clinic_id", clinicIds),
                         supabase.from("clinic_service_offered").select("*").in("clinic_id", clinicIds),
                         supabase.from("clinic_operating_hours").select("*").in("clinic_id", clinicIds),
                         supabase.from("clinic_photo").select("*").in("clinic_id", clinicIds).order("sort_order"),

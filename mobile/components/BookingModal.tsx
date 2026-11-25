@@ -771,6 +771,7 @@ export function BookingModal({
               title: 'Payment Confirmed & Consultation Booked',
               message: `Payment of ₱${feeNum.toFixed(2)} via ${paymentMethod === 'gcash' ? 'GCash' : 'Maya'} received (Ref: ${refNumber}). Your consultation at ${selectedClinic.name} (${selectedBatch.label}) is confirmed.`,
               userId: activeUser.id,
+              metadata: { appointment_id: apptId },
             });
             setPaymentReceipt({
               reference: refNumber,
@@ -1044,6 +1045,7 @@ export function BookingModal({
         title: 'Payment Confirmed & Consultation Booked',
         message: `Payment of ₱${feeNum.toFixed(2)} via ${paymentMethod === 'gcash' ? 'GCash' : 'Maya'} received (Ref: ${refNumber}). Your consultation at ${selectedClinic.name} (${selectedBatch.label}) is confirmed.`,
         userId: activeUser.id,
+        metadata: { appointment_id: apptId },
       });
 
       // 5. Set receipt modal data

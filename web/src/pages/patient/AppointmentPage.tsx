@@ -1373,14 +1373,16 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
 
         // Fetch doctors via zero-PII public RPC first, with explicit non-PII column fallback
         let rawDoctorRows: any[] = [];
+        let rpcSchedulesAuthoritative = false;
         try {
           const { data: rpcDocs, error: rpcErr } = await supabase.rpc(
             "get_clinic_public_doctor_schedules",
             { p_clinic_id: targetClinicId }
           );
 
-          if (!rpcErr && Array.isArray(rpcDocs) && rpcDocs.length > 0) {
+          if (!rpcErr && Array.isArray(rpcDocs)) {
             rawDoctorRows = rpcDocs;
+            rpcSchedulesAuthoritative = true;
           } else {
             const { data: docRows1, error: err1 } = await supabase
               .from("clinic_doctor")
@@ -1435,8 +1437,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
             }
           }
 
-          // Fallback to explicit non-PII columns if relation query failed (never select("*"))
-          if (rawDoctorRows.length === 0) {
+          // Fallback to explicit non-PII columns only if RPC was unavailable and relation query failed (never select("*"))
+          if (!rpcSchedulesAuthoritative && rawDoctorRows.length === 0) {
             const { data: fallbackRows } = await supabase
               .from("clinic_doctor")
               .select(
@@ -1451,8 +1453,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           console.warn("Direct clinic_doctor fetch error:", docErr);
         }
 
-        // Fallback to local storage cache if database returned no doctors
-        if (rawDoctorRows.length === 0) {
+        // Fallback to local storage cache only if RPC was unavailable and database returned no doctors
+        if (!rpcSchedulesAuthoritative && rawDoctorRows.length === 0) {
           try {
             const allCachedDocs: any[] = [];
             for (let i = 0; i < localStorage.length; i++) {

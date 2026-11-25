@@ -4816,16 +4816,17 @@ export async function getAppNotifications(userId: string): Promise<AppNotificati
 
 export async function addAppNotification(
   userId: string,
-  notif: Omit<AppNotification, 'id' | 'timestamp' | 'read'>
+  notif: Omit<AppNotification, 'id' | 'timestamp' | 'read'> & { metadata?: Record<string, any> }
 ): Promise<void> {
   try {
-    await supabase.from('user_notification').insert({
-      user_id: userId,
-      type: notif.type,
-      subtype: notif.subtype || null,
-      title: notif.title,
-      body: notif.message,
-      is_read: false,
+    // Dispatch via authoritative server-side RPC (respects RLS lockdown and validates recipient)
+    await supabase.rpc('dispatch_authorized_notification', {
+      p_recipient_user_id: userId,
+      p_title: notif.title,
+      p_message: notif.message,
+      p_type: notif.type,
+      p_subtype: notif.subtype || null,
+      p_metadata: (notif as any).metadata || {},
     });
   } catch (err) {
     console.warn('[Store] addAppNotification error:', err);
@@ -5019,11 +5020,7 @@ export async function getClinics(): Promise<ClinicRecord[]> {
 
           doctor_name,
 
-          email,
-
           photo_url,
-
-          user_id,
 
           duty_days,
 
@@ -5034,12 +5031,6 @@ export async function getClinics(): Promise<ClinicRecord[]> {
           duty_schedule,
 
           status,
-
-          user:user_id (
-
-            avatar_url
-
-          ),
 
           doctor_specializations (
 

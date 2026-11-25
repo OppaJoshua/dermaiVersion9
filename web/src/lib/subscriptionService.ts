@@ -1315,37 +1315,12 @@ export async function validateAndSyncSubscription(
       // 4. Alert the Admin notifications feed regarding the expired patient subscription
       if (!options?.skipAdminAlert) {
         try {
-          const { data: adminUsers } = await supabase
-            .from("user")
-            .select("user_id")
-            .eq("role", "admin");
-
-          if (adminUsers && adminUsers.length > 0) {
-            const { data: patientUser } = await supabase
-              .from("user")
-              .select("full_name, email")
-              .eq("user_id", userId)
-              .maybeSingle();
-
-            const patientName =
-              patientUser?.full_name || patientUser?.email || `User #${userId.slice(0, 8)}`;
-
-            for (const admin of adminUsers) {
-              const adminNotif = {
-                user_id: admin.user_id,
-                type: "subscription",
-                subtype: "admin_subscription_expired",
-                title: "Patient Subscription Expired",
-                body: `Subscription for ${patientName} has expired and was automatically downgraded to the Free plan.`,
-                is_read: false,
-                created_at: new Date().toISOString(),
-              };
-
-              const { error: aErr } = await supabase.from("user_notification").insert(adminNotif);
-              if (aErr) {
-                console.warn("[subscriptionService] Admin notification insert warning:", aErr.message);
-              }
-            }
+          // Authoritative server-side RPC (validates user expired subscription & fans out with idempotency)
+          const { error: rpcErr } = await supabase.rpc("notify_admins_subscription_expired", {
+            p_user_id: userId,
+          });
+          if (rpcErr) {
+            console.warn("[subscriptionService] Admin alert dispatch RPC warning:", rpcErr.message);
           }
         } catch (adminNotifErr) {
           console.warn("[subscriptionService] Admin alert dispatch warning:", adminNotifErr);

@@ -352,7 +352,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        // 4. Check Doctor Affiliation (try user_id first, then email fallback)
+        // 4. Check Doctor Affiliation (try user_id first, then authorized RPC link by confirmed email)
         let doctorFound = false;
         let doctorAffiliations: DoctorAffiliation[] = [];
 
@@ -372,33 +372,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        if (!doctorFound && currentEmail && !clinicFound && knownRole !== "admin") {
-          // 4b. Fallback to email lookup if user_id was not linked yet
-          const { data: dByEmail } = await supabase
-            .from("clinic_doctor")
-            .select("doctor_id, clinic_id, user_id, doctor_name")
-            .ilike("email", currentEmail)
-            .ilike("status", "active")
-            .order("created_at", { ascending: true })
-            .order("doctor_id");
-
-          if (dByEmail && dByEmail.length > 0) {
-            doctorFound = true;
-            doctorAffiliations = dByEmail as DoctorAffiliation[];
-            if (session?.user?.id) {
-              for (const doc of dByEmail) {
-                if (!doc.user_id) {
-                  try {
-                    await supabase
-                      .from("clinic_doctor")
-                      .update({ user_id: session.user.id })
-                      .eq("doctor_id", doc.doctor_id);
-                  } catch {
-                    // Non-blocking affiliation link
-                  }
-                }
-              }
+        if (!doctorFound && session?.user?.id && currentEmail && !clinicFound && knownRole !== "admin") {
+          // 4b. Authorized server-side affiliation linking by confirmed Auth email
+          try {
+            const { data: linkedAffs, error: linkErr } = await supabase.rpc(
+              "get_or_link_my_doctor_affiliations"
+            );
+            if (!linkErr && Array.isArray(linkedAffs) && linkedAffs.length > 0) {
+              doctorFound = true;
+              doctorAffiliations = linkedAffs as DoctorAffiliation[];
             }
+          } catch {
+            // Non-blocking affiliation link
           }
         }
 

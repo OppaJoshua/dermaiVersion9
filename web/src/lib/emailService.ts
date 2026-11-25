@@ -19,7 +19,7 @@ export async function sendClinicApprovalEmail(params: {
   recipientEmail: string;
   doctorName?: string;
 }): Promise<{ success: boolean; mailtoUrl: string; message: string }> {
-  const { clinicId, clinicName, recipientEmail, doctorName } = params;
+  const { clinicName, recipientEmail, doctorName } = params;
 
   const subject = `Clinic Verification Approved - ${clinicName}`;
   const plainTextBody = `Dear ${doctorName || clinicName} Team,
@@ -39,47 +39,9 @@ Best regards,
 The DermAI Support & Medical Review Team
 dermaisupport@gmail.com`;
 
-  // 1. Create In-App Notification in Supabase user_notification table
-  try {
-    const { data: matchedUser } = await supabase
-      .from("user")
-      .select("user_id")
-      .ilike("email", recipientEmail.trim().toLowerCase())
-      .maybeSingle();
-
-    if (matchedUser?.user_id) {
-      // Guard against double-insert if AdminClinicManagement already inserted an approval notification
-      const { data: existing } = await supabase
-        .from("user_notification")
-        .select("notif_id")
-        .eq("user_id", matchedUser.user_id)
-        .eq("subtype", "application_approved")
-        .gte("created_at", new Date(Date.now() - 60000).toISOString())
-        .limit(1);
-
-      if (!existing || existing.length === 0) {
-        const emailNotifPayload = {
-          user_id: matchedUser.user_id,
-          type: "clinic_application",
-          subtype: "application_approved",
-          title: "Clinic Application Approved",
-          body: `Congratulations! Your clinic application for ${clinicName} has been approved by the platform administrator. You can now access your full clinic dashboard, manage doctors, and accept patient appointments.`,
-          is_read: false,
-          created_at: new Date().toISOString(),
-        };
-
-        const { error: metaErr } = await supabase.from("user_notification").insert({
-          ...emailNotifPayload,
-          metadata: { clinic_id: clinicId, status: "approved" },
-        });
-        if (metaErr) {
-          await supabase.from("user_notification").insert(emailNotifPayload);
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("Could not insert user_notification:", err);
-  }
+  // 1. In-App Notification: Authoritative DB trigger `trg_notify_clinic_owner_on_approval`
+  // automatically creates the approval notification for the clinic owner upon status change.
+  // Direct client table insert is removed to prevent duplicate records and enforce RLS lockdown.
 
   // 2. Try Supabase Edge Function / API if deployed
   let functionDispatched = false;
@@ -137,27 +99,9 @@ Best regards,
 The DermAI Compliance Team
 dermaisupport@gmail.com`;
 
-  // Insert in-app notification
-  try {
-    const { data: matchedUser } = await supabase
-      .from("user")
-      .select("user_id")
-      .ilike("email", recipientEmail.trim().toLowerCase())
-      .maybeSingle();
-
-    if (matchedUser?.user_id) {
-      await supabase.from("user_notification").insert({
-        user_id: matchedUser.user_id,
-        type: "system",
-        subtype: "clinic_rejection",
-        title: "Clinic Registration Status Update",
-        body: `Your application for "${clinicName}" requires revision: ${reason || "Incomplete documents"}`,
-        is_read: false,
-      });
-    }
-  } catch {
-    /* ignore */
-  }
+  // 1. In-App Notification: Authoritative DB RPC `set_clinic_status`
+  // automatically creates the rejection notification for the clinic owner upon status transition to 'rejected'.
+  // Direct client table insert is removed to prevent redundant records and respect RLS lockdown.
 
   const mailtoUrl = `mailto:${encodeURIComponent(recipientEmail)}?subject=${encodeURIComponent(
     subject
