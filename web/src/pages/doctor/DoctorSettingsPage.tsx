@@ -10,6 +10,14 @@ import {
   Trash2,
   CheckCircle2,
   Stethoscope,
+  GraduationCap,
+  Award,
+  Briefcase,
+  Building2,
+  Edit3,
+  Save,
+  AlertCircle,
+  X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
 import { logAuditEvent } from "@/utils/auditLogger";
@@ -71,6 +79,11 @@ interface DoctorProfile {
   phone: string;
   clinicName: string;
   photo?: string;
+  yearsOfExperience?: number | null;
+  subspecialty?: string;
+  affiliations?: string;
+  education?: string;
+  certifications?: string;
 }
 
 const INITIAL_PROFILE: DoctorProfile = {
@@ -81,6 +94,11 @@ const INITIAL_PROFILE: DoctorProfile = {
   phone: "",
   clinicName: "",
   photo: "",
+  yearsOfExperience: null,
+  subspecialty: "",
+  affiliations: "",
+  education: "",
+  certifications: "",
 };
 
 const FAQS = [
@@ -145,6 +163,117 @@ export default function DoctorSettingsPage() {
   const [photoError, setPhotoError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const profileRequestRef = useRef(0);
+
+  // Professional Credentials Editing State
+  const [isEditingCredentials, setIsEditingCredentials] = useState(false);
+  const isEditingCredentialsRef = useRef(false);
+  const [credentialsForm, setCredentialsForm] = useState({
+    yearsOfExperience: "" as string | number,
+    subspecialty: "",
+    affiliations: "",
+    education: "",
+    certifications: "",
+  });
+
+  const updateIsEditingCredentials = (editing: boolean) => {
+    isEditingCredentialsRef.current = editing;
+    setIsEditingCredentials(editing);
+  };
+  const [savingCredentials, setSavingCredentials] = useState(false);
+  const [credentialsSaved, setCredentialsSaved] = useState(false);
+  const [credentialsError, setCredentialsError] = useState<string | null>(null);
+
+  const handleSaveCredentials = async () => {
+    setCredentialsError(null);
+
+    // Validate years of experience: allow empty/blank as null, require integer 0-75
+    let numYears: number | null = null;
+    const rawYears = credentialsForm.yearsOfExperience;
+    if (rawYears !== "" && rawYears !== null && rawYears !== undefined) {
+      const trimmedYears = String(rawYears).trim();
+      if (trimmedYears !== "") {
+        if (!/^\d+$/.test(trimmedYears)) {
+          setCredentialsError("Years of experience must be a whole number between 0 and 75.");
+          return;
+        }
+        const parsed = Number(trimmedYears);
+        if (parsed < 0 || parsed > 75) {
+          setCredentialsError("Years of experience must be between 0 and 75.");
+          return;
+        }
+        numYears = parsed;
+      }
+    }
+
+    setSavingCredentials(true);
+    try {
+      const payload = {
+        years_of_experience: numYears,
+        subspecialty: credentialsForm.subspecialty.trim() || null,
+        affiliations: credentialsForm.affiliations.trim() || null,
+        education: credentialsForm.education.trim() || null,
+        certifications: credentialsForm.certifications.trim() || null,
+        updated_at: new Date().toISOString(),
+      };
+
+      let updateQuery = supabase.from("clinic_doctor").update(payload);
+
+      if (sessionUserId) {
+        updateQuery = updateQuery.eq("user_id", sessionUserId).ilike("status", "active");
+      } else if (profile.id) {
+        updateQuery = updateQuery.eq("doctor_id", profile.id);
+      } else {
+        throw new Error("Could not determine your doctor account identifier.");
+      }
+
+      const { data: updatedRows, error: updateErr } = await updateQuery.select("doctor_id");
+      if (updateErr) {
+        throw updateErr;
+      }
+
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error("No active doctor affiliations found to update. Changes were not saved.");
+      }
+
+      setProfile((prev) => ({
+        ...prev,
+        yearsOfExperience: numYears,
+        subspecialty: credentialsForm.subspecialty.trim() || "",
+        affiliations: credentialsForm.affiliations.trim() || "",
+        education: credentialsForm.education.trim() || "",
+        certifications: credentialsForm.certifications.trim() || "",
+      }));
+
+      setCredentialsSaved(true);
+      updateIsEditingCredentials(false);
+      setTimeout(() => setCredentialsSaved(false), 3000);
+
+      if (activeClinicId && activeClinicId !== "all") {
+        try {
+          const rawStored = localStorage.getItem(`dermai_doctor_profile_${activeClinicId}`);
+          const parsed = rawStored ? JSON.parse(rawStored) : {};
+          localStorage.setItem(
+            `dermai_doctor_profile_${activeClinicId}`,
+            JSON.stringify({
+              ...parsed,
+              yearsOfExperience: numYears,
+              subspecialty: credentialsForm.subspecialty.trim() || "",
+              affiliations: credentialsForm.affiliations.trim() || "",
+              education: credentialsForm.education.trim() || "",
+              certifications: credentialsForm.certifications.trim() || "",
+            })
+          );
+        } catch {}
+      }
+
+      window.dispatchEvent(new CustomEvent("dermai_doctor_profile_updated"));
+    } catch (err: any) {
+      console.error("Failed to save doctor professional background:", err);
+      setCredentialsError(err.message || "Failed to update professional background. Please try again.");
+    } finally {
+      setSavingCredentials(false);
+    }
+  };
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -288,11 +417,47 @@ export default function DoctorSettingsPage() {
   const loadData = useCallback(async () => {
     const requestId = ++profileRequestRef.current;
     if (!activeClinicId || activeClinicId === "all") {
-      setProfile({
+      let consolidatedCredentials: any = null;
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const curUserId = sessionData?.session?.user?.id;
+        if (curUserId) {
+          setSessionUserId(curUserId);
+          const { data: anyDoc } = await supabase
+            .from("clinic_doctor")
+            .select("years_of_experience, subspecialty, affiliations, education, certifications")
+            .eq("user_id", curUserId)
+            .ilike("status", "active")
+            .limit(1)
+            .maybeSingle();
+          consolidatedCredentials = anyDoc;
+        }
+      } catch {}
+
+      const baseProfile: DoctorProfile = {
         ...INITIAL_PROFILE,
         fullName: doctorName || affiliations[0]?.doctor_name || "",
         photo: "",
-      });
+        yearsOfExperience: consolidatedCredentials?.years_of_experience ?? null,
+        subspecialty: consolidatedCredentials?.subspecialty || "",
+        affiliations: consolidatedCredentials?.affiliations || "",
+        education: consolidatedCredentials?.education || "",
+        certifications: consolidatedCredentials?.certifications || "",
+      };
+      if (requestId !== profileRequestRef.current) return;
+      setProfile((prev) => ({
+        ...baseProfile,
+        fullName: baseProfile.fullName || prev.fullName,
+      }));
+      if (!isEditingCredentialsRef.current) {
+        setCredentialsForm({
+          yearsOfExperience: consolidatedCredentials?.years_of_experience ?? "",
+          subspecialty: consolidatedCredentials?.subspecialty || "",
+          affiliations: consolidatedCredentials?.affiliations || "",
+          education: consolidatedCredentials?.education || "",
+          certifications: consolidatedCredentials?.certifications || "",
+        });
+      }
       return;
     }
 
@@ -325,6 +490,11 @@ export default function DoctorSettingsPage() {
               doctor_name,
               prc_license,
               photo_url,
+              years_of_experience,
+              subspecialty,
+              affiliations,
+              education,
+              certifications,
               clinic:clinic_id ( name ),
               doctor_specializations (
                 specialization_id,
@@ -353,6 +523,11 @@ export default function DoctorSettingsPage() {
               doctor_name,
               prc_license,
               photo_url,
+              years_of_experience,
+              subspecialty,
+              affiliations,
+              education,
+              certifications,
               clinic:clinic_id ( name ),
               doctor_specializations (
                 specialization_id,
@@ -408,16 +583,33 @@ export default function DoctorSettingsPage() {
       const updatedProfile: DoctorProfile = {
         id: docFound?.doctor_id || storedDocId || "",
         userId: sessionUserId || docFound?.user_id || "",
-        fullName: docFound?.doctor_name || "",
+        fullName: docFound?.doctor_name || activeAffiliation?.doctor_name || doctorName || "",
         email: docFound?.email || "",
         prcLicense: docFound?.prc_license || "",
         specializations: parsedSpecializations,
         phone: docFound?.contact_number || "",
         clinicName: clinicObj?.name || "",
         photo: docFound?.photo_url || "",
+        yearsOfExperience: docFound?.years_of_experience ?? null,
+        subspecialty: docFound?.subspecialty || "",
+        affiliations: docFound?.affiliations || "",
+        education: docFound?.education || "",
+        certifications: docFound?.certifications || "",
       };
       if (requestId !== profileRequestRef.current) return;
-      setProfile(updatedProfile);
+      setProfile((prev) => ({
+        ...updatedProfile,
+        fullName: updatedProfile.fullName || prev.fullName,
+      }));
+      if (!isEditingCredentialsRef.current) {
+        setCredentialsForm({
+          yearsOfExperience: docFound?.years_of_experience ?? "",
+          subspecialty: docFound?.subspecialty || "",
+          affiliations: docFound?.affiliations || "",
+          education: docFound?.education || "",
+          certifications: docFound?.certifications || "",
+        });
+      }
       try {
         localStorage.setItem(
           `dermai_doctor_profile_${activeClinicId}`,
@@ -426,6 +618,11 @@ export default function DoctorSettingsPage() {
             fullName: updatedProfile.fullName,
             clinic: updatedProfile.clinicName,
             photo: updatedProfile.photo,
+            yearsOfExperience: updatedProfile.yearsOfExperience,
+            subspecialty: updatedProfile.subspecialty,
+            affiliations: updatedProfile.affiliations,
+            education: updatedProfile.education,
+            certifications: updatedProfile.certifications,
           })
         );
       } catch {}
@@ -796,6 +993,239 @@ export default function DoctorSettingsPage() {
         </div>
       </div>
 
+      {/* Professional Background & Credentials Card */}
+      <div className="bg-white rounded-2xl border border-sky-100/80 p-5 sm:p-6 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <Award className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900 tracking-tight">
+                Professional Background &amp; Credentials
+              </h2>
+              <p className="text-xs text-slate-500">
+                Patients will see this information on your public clinic profile.
+              </p>
+            </div>
+          </div>
+
+          {!isEditingCredentials ? (
+            <button
+              type="button"
+              onClick={() => {
+                setCredentialsError(null);
+                setCredentialsForm({
+                  yearsOfExperience: profile.yearsOfExperience ?? "",
+                  subspecialty: profile.subspecialty || "",
+                  affiliations: profile.affiliations || "",
+                  education: profile.education || "",
+                  certifications: profile.certifications || "",
+                });
+                updateIsEditingCredentials(true);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer w-full sm:w-auto"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>Edit Credentials</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <button
+                type="button"
+                disabled={savingCredentials}
+                onClick={() => {
+                  setCredentialsError(null);
+                  updateIsEditingCredentials(false);
+                }}
+                className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer flex-1 sm:flex-initial"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingCredentials}
+                onClick={handleSaveCredentials}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer shadow-xs flex-1 sm:flex-initial"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingCredentials ? "Saving..." : "Save Changes"}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {credentialsSaved && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-2 text-xs text-emerald-800 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>Professional background updated successfully across all affiliated clinics.</span>
+          </div>
+        )}
+
+        {credentialsError && (
+          <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs text-rose-800 font-medium">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{credentialsError}</span>
+          </div>
+        )}
+
+        {isEditingCredentials ? (
+          <div className="space-y-4 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                  Years of Experience (0–75)
+                </label>
+                <div className="relative">
+                  <Briefcase className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="number"
+                    min={0}
+                    max={75}
+                    value={credentialsForm.yearsOfExperience}
+                    onChange={(e) =>
+                      setCredentialsForm((prev) => ({
+                        ...prev,
+                        yearsOfExperience: e.target.value === "" ? "" : Number(e.target.value),
+                      }))
+                    }
+                    placeholder="e.g. 10"
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                  Subspecialty
+                </label>
+                <div className="relative">
+                  <Stethoscope className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={credentialsForm.subspecialty}
+                    onChange={(e) =>
+                      setCredentialsForm((prev) => ({ ...prev, subspecialty: e.target.value }))
+                    }
+                    placeholder="e.g. Pediatric Dermatology, Mohs Surgery, Cosmetic Dermatology"
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Education
+              </label>
+              <div className="relative">
+                <GraduationCap className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.education}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, education: e.target.value }))
+                  }
+                  placeholder="e.g. Doctor of Medicine - UST Faculty of Medicine & Surgery; Dermatology Residency - PGH"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Certifications
+              </label>
+              <div className="relative">
+                <Award className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.certifications}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, certifications: e.target.value }))
+                  }
+                  placeholder="e.g. Philippine Board of Dermatology Diplomate (DPBD); Fellow - Philippine Dermatological Society (FPDS)"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Professional Affiliations &amp; Societies
+              </label>
+              <div className="relative">
+                <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.affiliations}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, affiliations: e.target.value }))
+                  }
+                  placeholder="e.g. Philippine Dermatological Society (PDS); Philippine Medical Association (PMA); International Society of Dermatology"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Briefcase className="w-3.5 h-3.5 text-slate-500" />
+                Years of Experience
+              </span>
+              <p className="text-sm font-semibold text-slate-900">
+                {profile.yearsOfExperience !== null && profile.yearsOfExperience !== undefined
+                  ? `${profile.yearsOfExperience} ${profile.yearsOfExperience === 1 ? "year" : "years"}`
+                  : <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Stethoscope className="w-3.5 h-3.5 text-slate-500" />
+                Subspecialty
+              </span>
+              <p className="text-sm font-semibold text-slate-900">
+                {profile.subspecialty || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60 md:col-span-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <GraduationCap className="w-3.5 h-3.5 text-slate-500" />
+                Education &amp; Training
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.education || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Award className="w-3.5 h-3.5 text-slate-500" />
+                Board &amp; Professional Certifications
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.certifications || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-slate-500" />
+                Professional Affiliations &amp; Societies
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.affiliations || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Consolidated Duty Schedules — all branches with clinic badges */}
       <ConsolidatedDutyScheduleCard affiliations={affiliations} />
 
@@ -972,7 +1402,7 @@ export default function DoctorSettingsPage() {
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-center sm:justify-start gap-3 flex-wrap">
                 <h2 className="text-xl sm:text-2xl md:text-[26px] font-bold text-slate-900 tracking-tight">
-                  {profile.fullName || "Doctor"}
+                  {profile.fullName || activeAffiliation?.doctor_name || doctorName || "Doctor"}
                 </h2>
               </div>
 
@@ -1075,6 +1505,239 @@ export default function DoctorSettingsPage() {
             <p className="text-sm text-[#94A3B8] mt-0.5">Official clinic mobile</p>
           </div>
         </div>
+      </div>
+
+      {/* Professional Background & Credentials Card */}
+      <div className="bg-white rounded-2xl border border-sky-100/80 p-5 sm:p-6 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <Award className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900 tracking-tight">
+                Professional Background &amp; Credentials
+              </h2>
+              <p className="text-xs text-slate-500">
+                Patients will see this information on your public clinic profile.
+              </p>
+            </div>
+          </div>
+
+          {!isEditingCredentials ? (
+            <button
+              type="button"
+              onClick={() => {
+                setCredentialsError(null);
+                setCredentialsForm({
+                  yearsOfExperience: profile.yearsOfExperience ?? "",
+                  subspecialty: profile.subspecialty || "",
+                  affiliations: profile.affiliations || "",
+                  education: profile.education || "",
+                  certifications: profile.certifications || "",
+                });
+                updateIsEditingCredentials(true);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer w-full sm:w-auto"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>Edit Credentials</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <button
+                type="button"
+                disabled={savingCredentials}
+                onClick={() => {
+                  setCredentialsError(null);
+                  updateIsEditingCredentials(false);
+                }}
+                className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer flex-1 sm:flex-initial"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingCredentials}
+                onClick={handleSaveCredentials}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer shadow-xs flex-1 sm:flex-initial"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingCredentials ? "Saving..." : "Save Changes"}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {credentialsSaved && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-2 text-xs text-emerald-800 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>Professional background updated successfully across all affiliated clinics.</span>
+          </div>
+        )}
+
+        {credentialsError && (
+          <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs text-rose-800 font-medium">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{credentialsError}</span>
+          </div>
+        )}
+
+        {isEditingCredentials ? (
+          <div className="space-y-4 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                  Years of Experience (0–75)
+                </label>
+                <div className="relative">
+                  <Briefcase className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="number"
+                    min={0}
+                    max={75}
+                    value={credentialsForm.yearsOfExperience}
+                    onChange={(e) =>
+                      setCredentialsForm((prev) => ({
+                        ...prev,
+                        yearsOfExperience: e.target.value === "" ? "" : Number(e.target.value),
+                      }))
+                    }
+                    placeholder="e.g. 10"
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                  Subspecialty
+                </label>
+                <div className="relative">
+                  <Stethoscope className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={credentialsForm.subspecialty}
+                    onChange={(e) =>
+                      setCredentialsForm((prev) => ({ ...prev, subspecialty: e.target.value }))
+                    }
+                    placeholder="e.g. Pediatric Dermatology, Mohs Surgery, Cosmetic Dermatology"
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Education
+              </label>
+              <div className="relative">
+                <GraduationCap className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.education}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, education: e.target.value }))
+                  }
+                  placeholder="e.g. Doctor of Medicine - UST Faculty of Medicine & Surgery; Dermatology Residency - PGH"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Certifications
+              </label>
+              <div className="relative">
+                <Award className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.certifications}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, certifications: e.target.value }))
+                  }
+                  placeholder="e.g. Philippine Board of Dermatology Diplomate (DPBD); Fellow - Philippine Dermatological Society (FPDS)"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                Professional Affiliations &amp; Societies
+              </label>
+              <div className="relative">
+                <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <textarea
+                  rows={2}
+                  value={credentialsForm.affiliations}
+                  onChange={(e) =>
+                    setCredentialsForm((prev) => ({ ...prev, affiliations: e.target.value }))
+                  }
+                  placeholder="e.g. Philippine Dermatological Society (PDS); Philippine Medical Association (PMA); International Society of Dermatology"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 text-slate-900 outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-500 resize-none"
+                />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Briefcase className="w-3.5 h-3.5 text-slate-500" />
+                Years of Experience
+              </span>
+              <p className="text-sm font-semibold text-slate-900">
+                {profile.yearsOfExperience !== null && profile.yearsOfExperience !== undefined
+                  ? `${profile.yearsOfExperience} ${profile.yearsOfExperience === 1 ? "year" : "years"}`
+                  : <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Stethoscope className="w-3.5 h-3.5 text-slate-500" />
+                Subspecialty
+              </span>
+              <p className="text-sm font-semibold text-slate-900">
+                {profile.subspecialty || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60 md:col-span-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <GraduationCap className="w-3.5 h-3.5 text-slate-500" />
+                Education &amp; Training
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.education || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Award className="w-3.5 h-3.5 text-slate-500" />
+                Board &amp; Professional Certifications
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.certifications || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200/60">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1 flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-slate-500" />
+                Professional Affiliations &amp; Societies
+              </span>
+              <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                {profile.affiliations || <span className="text-slate-400 font-normal italic">Not specified</span>}
+              </p>
+            </div>
+          </div>
+        )}
       </div>
 
       <DoctorDutyScheduleCard
