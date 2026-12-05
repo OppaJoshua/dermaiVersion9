@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, Link, useSearchParams } from "react-router-dom";
 import { supabase } from "../../lib/supabaseClient";
 import { useAuth } from "../../context/AuthContext";
+import { hasPendingClinicRegistrationAuth } from "../../lib/clinicRegistrationDraft";
 import logo from "@/assets/logo2.png";
 import { motion } from "framer-motion";
 import { AlertCircle, ArrowRight } from "lucide-react";
@@ -88,7 +89,11 @@ export default function AuthCallbackPage() {
     if (roleLoading || !role) return;
 
     let destination = ROLE_HOME[role] ?? "/dashboard";
-    if (role === "patient" && !isProfileComplete) {
+    const isPendingClinicReg = hasPendingClinicRegistrationAuth();
+    if (isPendingClinicReg && role !== "admin" && role !== "doctor") {
+      // Allow clinic applicants to return directly to /register-clinic without patient onboarding
+      destination = "/register-clinic?resume=1";
+    } else if (role === "patient" && !isProfileComplete) {
       destination = "/dashboard/profile?first_time=1";
     }
 

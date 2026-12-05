@@ -4,6 +4,10 @@ import { X, Loader2, ShieldCheck, FileText, CheckCircle2 } from "lucide-react";
 import logo from "@/assets/logo2.png";
 import loginBg from "@/assets/Login Background.png";
 import { useAuth } from "../../context/AuthContext";
+import {
+  hasPendingClinicRegistrationAuth,
+  markPendingClinicRegistrationAuth,
+} from "../../lib/clinicRegistrationDraft";
 
 function GoogleIcon() {
   return (
@@ -74,12 +78,19 @@ export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const from = location.state?.from;
+  const isClinicRegistrationReturn =
+    from === "/register-clinic" ||
+    from === "/for-clinics/register" ||
+    hasPendingClinicRegistrationAuth();
   const { session, loading, role, roleLoading, isProfileComplete, signInWithMagicLink, signInWithGoogle } = useAuth();
 
   useEffect(() => {
     if (loading || roleLoading) return;
     if (session && role) {
-      if (role === "patient" && !isProfileComplete) {
+      if (isClinicRegistrationReturn && role !== "admin" && role !== "doctor") {
+        // Bypass patient personal-info onboarding when returning to complete clinic registration
+        navigate("/register-clinic?resume=1", { replace: true });
+      } else if (role === "patient" && !isProfileComplete) {
         navigate("/dashboard/profile?first_time=1", { replace: true });
       } else if (from && (role === "patient" || !ROLE_HOME[role])) {
         navigate(from, { replace: true });
@@ -87,7 +98,7 @@ export default function LoginPage() {
         navigate(ROLE_HOME[role] ?? "/dashboard", { replace: true });
       }
     }
-  }, [session, loading, role, roleLoading, isProfileComplete, navigate, from]);
+  }, [session, loading, role, roleLoading, isProfileComplete, isClinicRegistrationReturn, navigate, from]);
 
   const executeEmailSignIn = async () => {
     if (!email.trim()) return;
@@ -97,6 +108,9 @@ export default function LoginPage() {
     try {
       localStorage.setItem("dermai_user_agreement_accepted", new Date().toISOString());
     } catch {}
+    if (isClinicRegistrationReturn) {
+      markPendingClinicRegistrationAuth();
+    }
 
     const { error: sendError } = await signInWithMagicLink(email.trim());
     setSubmitting(false);
@@ -113,6 +127,9 @@ export default function LoginPage() {
     try {
       localStorage.setItem("dermai_user_agreement_accepted", new Date().toISOString());
     } catch {}
+    if (isClinicRegistrationReturn) {
+      markPendingClinicRegistrationAuth();
+    }
     const { error: googleError } = await signInWithGoogle();
     if (googleError) setError(googleError);
   };

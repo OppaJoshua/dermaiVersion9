@@ -1,0 +1,37 @@
+# Environment & secret files (NEVER include in Docker image)
+.env
+.env.*
+*.env
+
+# Local virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Non-runtime research, calibration, offline scripts & test artifacts
+experiments/
+calibration/
+scripts/
+app/tests/
+tests/
+
+# VCS, IDE & documentation files
+.git/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+*.log
+*.md
+
+# NOTE: models/unfreeze_best.h5 and models/skin_validator_final.h5 are
+# intentionally NOT ignored here so private Cloud Build can package them into
+# the Cloud Run container image while Git (.gitignore) keeps them out of GitHub.

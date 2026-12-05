@@ -31,26 +31,36 @@ PORT = int(os.getenv("PORT", 8000))
 DEBUG = os.getenv("DEBUG", "True").lower() == "true"
 
 # CORS origins (comma-separated)
-ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        "ALLOWED_ORIGINS",
-        "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174,http://localhost:3000,http://localhost:8081,http://localhost:8082,http://127.0.0.1:8081,http://192.168.100.42:8081"
-    ).split(",")
-    if origin.strip()
-]
-for _default_origin in (
+# Local dev (DEBUG=True) preserves localhost/LAN origins; production (DEBUG=False)
+# strictly uses only explicitly configured ALLOWED_ORIGINS.
+_LOCAL_DEFAULT_ORIGINS = (
     "http://localhost:5173",
     "http://localhost:5174",
     "http://127.0.0.1:5173",
     "http://127.0.0.1:5174",
+    "http://localhost:3000",
     "http://localhost:8081",
     "http://localhost:8082",
     "http://127.0.0.1:8081",
     "http://192.168.100.42:8081",
-):
-    if _default_origin not in ALLOWED_ORIGINS:
-        ALLOWED_ORIGINS.append(_default_origin)
+)
+
+_raw_allowed_origins = os.getenv("ALLOWED_ORIGINS")
+if _raw_allowed_origins is not None:
+    ALLOWED_ORIGINS = [
+        origin.strip().rstrip("/")
+        for origin in _raw_allowed_origins.split(",")
+        if origin.strip()
+    ]
+elif DEBUG:
+    ALLOWED_ORIGINS = list(_LOCAL_DEFAULT_ORIGINS)
+else:
+    ALLOWED_ORIGINS = []
+
+if DEBUG:
+    for _default_origin in _LOCAL_DEFAULT_ORIGINS:
+        if _default_origin not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(_default_origin)
 
 # ============================================
 # MODEL CONFIGURATION
@@ -156,4 +166,4 @@ except (ValueError, TypeError) as e:
 CLASSIFIER_CONFIDENCE_FALLBACK: float = float(
     os.getenv("CLASSIFIER_CONFIDENCE_FALLBACK", "60.0")
 )
-
+

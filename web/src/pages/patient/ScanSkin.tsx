@@ -686,61 +686,87 @@ export default function ScanSkinPage() {
       if (user?.id) {
         const ts = Date.now();
         const sanitizeFileName = (name: string) => name.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const cleanupUploadedPhotos = async (paths: Array<string | undefined>) => {
+          const filesToClean = paths.filter((p): p is string => Boolean(p));
+          if (filesToClean.length === 0) return;
+          try {
+            await supabase.storage.from("scan-uploads").remove(filesToClean);
+          } catch (cleanupErr) {
+            console.warn("[ScanSkin] Orphan storage cleanup skipped:", cleanupErr);
+          }
+        };
 
-        // Upload close-up
+        // Upload close-up (unique timestamped key — upsert: false)
         const safeCloseUpName = sanitizeFileName(closeUpFile.name);
         const closeUpPath = `${user.id}/${ts}_close_up_${safeCloseUpName}`;
-        const { error: upErr1 } = await supabase.storage
-          .from("scan-uploads")
-          .upload(closeUpPath, closeUpFile, { upsert: true });
-        if (!upErr1) {
-          uploadedCloseUpPath = closeUpPath;
-        } else {
-          console.error("[ScanSkin] Close-up upload error:", upErr1.message);
+        let upErr1: { message: string } | null = null;
+        try {
+          const closeUpUploadRes = await supabase.storage
+            .from("scan-uploads")
+            .upload(closeUpPath, closeUpFile, { upsert: false });
+          upErr1 = closeUpUploadRes.error;
+        } catch (closeUpUploadException) {
+          throw new Error(
+            "We couldn't upload your close-up skin photo to save this scan. Please check your connection and try again.",
+            { cause: closeUpUploadException }
+          );
         }
+        if (upErr1) {
+          console.error("[ScanSkin] Close-up upload error:", upErr1.message);
+          throw new Error(
+            "We couldn't upload your close-up skin photo to save this scan. Please check your connection and try again."
+          );
+        }
+        uploadedCloseUpPath = closeUpPath;
 
-        // Upload wide view
+        // Upload wide view (unique timestamped key — upsert: false; clean up close-up on failure)
         const safeWideName = sanitizeFileName(wideFile.name);
         const widePath = `${user.id}/${ts}_wide_${safeWideName}`;
-        const { error: upErr2 } = await supabase.storage
-          .from("scan-uploads")
-          .upload(widePath, wideFile, { upsert: true });
-        if (!upErr2) {
-          uploadedWidePath = widePath;
-        } else {
-          console.error("[ScanSkin] Wide-view upload error:", upErr2.message);
+        let upErr2: { message: string } | null = null;
+        try {
+          const wideUploadRes = await supabase.storage
+            .from("scan-uploads")
+            .upload(widePath, wideFile, { upsert: false });
+          upErr2 = wideUploadRes.error;
+        } catch (wideUploadException) {
+          await cleanupUploadedPhotos([uploadedCloseUpPath]);
+          uploadedCloseUpPath = undefined;
+          throw new Error(
+            "We couldn't upload your wider-area skin photo to save this scan. Please check your connection and try again.",
+            { cause: wideUploadException }
+          );
         }
+        if (upErr2) {
+          console.error("[ScanSkin] Wide-view upload error:", upErr2.message);
+          await cleanupUploadedPhotos([uploadedCloseUpPath]);
+          uploadedCloseUpPath = undefined;
+          throw new Error(
+            "We couldn't upload your wider-area skin photo to save this scan. Please check your connection and try again."
+          );
+        }
+        uploadedWidePath = widePath;
 
-          // Insert into ai_scan_result with questionnaire_answers
-          const { data: scanInsertData, error: insertErr } = await supabase
-            .from("ai_scan_result")
-            .insert({
-              user_id: user.id,
-              confidence_score: effectiveConfidence,
-              status: "completed",
-              referral_suggested: isLowConfidence,
-              condition_id: conditionUUID,
-              photo_url: uploadedCloseUpPath || null,
-              photo_url_wide: uploadedWidePath || null,
-              body_part: "Skin Assessment",
-              questionnaire_answers: questionnaireData,
-            })
-            .select("analysis_id")
-            .maybeSingle();
+        // Insert into ai_scan_result only after both uploads succeed
+        const { data: scanInsertData, error: insertErr } = await supabase
+          .from("ai_scan_result")
+          .insert({
+            user_id: user.id,
+            confidence_score: effectiveConfidence,
+            status: "completed",
+            referral_suggested: isLowConfidence,
+            condition_id: conditionUUID,
+            photo_url: uploadedCloseUpPath,
+            photo_url_wide: uploadedWidePath,
+            body_part: "Skin Assessment",
+            questionnaire_answers: questionnaireData,
+          })
+          .select("analysis_id")
+          .maybeSingle();
 
         if (insertErr) {
           console.error("[ScanSkin] Failed to insert ai_scan_result:", insertErr);
           // Clean up newly uploaded files from this failed attempt to avoid orphaned files
-          const filesToClean = [uploadedCloseUpPath, uploadedWidePath].filter(
-            (p): p is string => Boolean(p)
-          );
-          if (filesToClean.length > 0) {
-            try {
-              await supabase.storage.from("scan-uploads").remove(filesToClean);
-            } catch (cleanupErr) {
-              console.warn("[ScanSkin] Orphan storage cleanup skipped:", cleanupErr);
-            }
-          }
+          await cleanupUploadedPhotos([uploadedCloseUpPath, uploadedWidePath]);
           throw new Error("We couldn't save your scan result. Please try again. Your scan has not been confirmed as saved.");
         } else if (scanInsertData?.analysis_id) {
           analysisId = scanInsertData.analysis_id;

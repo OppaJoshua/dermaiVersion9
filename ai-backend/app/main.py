@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import ALLOWED_ORIGINS, DEBUG, MODEL_PATH, CLASS_NAMES, validate_config
 from app.services.model_loader import model_loader
+from app.services.skin_validator import skin_validator
 from app.routers import predict as predict_router
 from app.schemas.prediction import HealthResponse
 
@@ -36,7 +37,6 @@ async def lifespan(app: FastAPI):
     print(f"   Classes: {CLASS_NAMES}")
     
     # Load skin validator first (it's the pre-check)
-    from app.services.skin_validator import skin_validator
     print("\n[..] Loading human-skin validator...")
     skin_validator.load()
 
@@ -80,15 +80,17 @@ async def validation_exception_handler(request, exc):
     sanitized = [_sanitize_error(e) for e in exc.errors()]
     return JSONResponse(status_code=422, content={"detail": sanitized})
 
-# CORS — allow frontend to call us
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=".*",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS — allow verified frontend origins (wildcard regex restricted to local DEBUG mode)
+_cors_kwargs = {
+    "allow_origins": ALLOWED_ORIGINS,
+    "allow_credentials": True,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"],
+}
+if DEBUG:
+    _cors_kwargs["allow_origin_regex"] = ".*"
+
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 
 # ============================================
@@ -113,14 +115,21 @@ async def root():
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health():
-    """Health check endpoint"""
-    model_loaded = model_loader._model is not None
-    return HealthResponse(
-        status="healthy" if model_loaded else "loading",
-        model_loaded=model_loaded,
-        model_path=str(MODEL_PATH),
-        classes=CLASS_NAMES,
-    )
+    """Health check endpoint — requires both ResNet50 classifier and skin validator"""
+    classifier_loaded = model_loader._model is not None
+    validator_loaded = skin_validator._model is not None
+    both_loaded = classifier_loaded and validator_loaded
+
+    payload = {
+        "status": "healthy" if both_loaded else "loading",
+        "model_loaded": both_loaded,
+        "classifier_loaded": classifier_loaded,
+        "skin_validator_loaded": validator_loaded,
+        "model_path": str(MODEL_PATH),
+        "classes": CLASS_NAMES,
+        "version": "1.0.0",
+    }
+    return JSONResponse(status_code=200 if both_loaded else 503, content=payload)
 
 
 # ============================================

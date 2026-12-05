@@ -1,7 +1,16 @@
 import { useState, useRef, useEffect } from "react";
 import type { ChangeEvent, FormEvent, DragEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
+import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabaseClient";
+import { useAuth } from "@/context/AuthContext";
+import {
+  saveClinicRegistrationDraft,
+  loadClinicRegistrationDraft,
+  clearClinicRegistrationDraft,
+  markPendingClinicRegistrationAuth,
+  clearPendingClinicRegistrationAuth,
+} from "@/lib/clinicRegistrationDraft";
 import { notifyAdminNewClinicApplication } from "@/lib/notificationService";
 import {
   ArrowLeft,
@@ -49,6 +58,58 @@ const popularServices = [
   "Scar Treatment",
 ];
 
+type LegalDocField = "businessPermit" | "dtiSec" | "bir";
+type LegalDocErrors = Partial<Record<LegalDocField, string>>;
+type ErrorBannerKind = "validation" | "auth" | "session" | "submission";
+type SessionRecoveryResult = {
+  session: Session | null;
+  error: { message?: string; status?: number } | null;
+};
+
+const MAX_LEGAL_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_LEGAL_DOC_MIME_TYPES = new Set([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+]);
+const ALLOWED_LEGAL_DOC_EXTENSIONS = [".pdf", ".png", ".jpg", ".jpeg", ".webp"];
+
+const LEGAL_DOC_LABELS: Record<LegalDocField, string> = {
+  businessPermit: "Mayor's / Business Permit",
+  dtiSec: "DTI Certificate (Sole Proprietor) or SEC Registration (Corporation)",
+  bir: "BIR Certificate of Registration (Form 2303)",
+};
+
+const LEGAL_DOC_MISSING_MESSAGES: Record<LegalDocField, string> = {
+  businessPermit: "Please upload a scanned copy or photo of your Mayor's / Business Permit.",
+  dtiSec: "Please upload your DTI Certificate (Sole Proprietor) or SEC Registration (Corporation).",
+  bir: "Please upload your BIR Certificate of Registration (Form 2303).",
+};
+
+function validateLegalDocFile(file: File): string | null {
+  const lowerName = file.name.toLowerCase();
+  const hasAllowedExtension = ALLOWED_LEGAL_DOC_EXTENSIONS.some((ext) =>
+    lowerName.endsWith(ext)
+  );
+  const normalizedMime = (file.type || "").toLowerCase();
+  const hasAllowedMime = normalizedMime
+    ? ALLOWED_LEGAL_DOC_MIME_TYPES.has(normalizedMime)
+    : hasAllowedExtension;
+
+  if (!hasAllowedExtension || !hasAllowedMime) {
+    return "Invalid file type. Only PDF, PNG, JPG/JPEG, and WEBP files are accepted.";
+  }
+  if (file.size <= 0) {
+    return "The selected file is empty. Please choose a valid PDF, PNG, JPG, or WEBP file.";
+  }
+  if (file.size > MAX_LEGAL_DOC_BYTES) {
+    return "File exceeds the 10 MB maximum size limit. Please choose a smaller file.";
+  }
+  return null;
+}
+
 interface UploadedDoc {
   file: File;
   name: string;
@@ -63,6 +124,15 @@ interface PhotoItem {
   name: string;
   size: number;
   dataUrl: string;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
 }
 
 function formatFileSize(bytes: number): string {
@@ -128,12 +198,48 @@ const STEPS = [
 ];
 
 export default function RegisterClinic() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const {
+    session: authSession,
+    user: authUser,
+    loading: authLoading,
+    signInWithGoogle,
+    signInWithMagicLink,
+  } = useAuth();
+  const isAuthenticated = Boolean(authSession?.user?.id || authUser?.id);
+  const sessionRecoveryPromiseRef = useRef<Promise<SessionRecoveryResult> | null>(null);
+  const hasAutoResumedRef = useRef(false);
+
   const [currentStep, setCurrentStep] = useState(1);
   const [direction, setDirection] = useState(1); // 1 = forward, -1 = backward
   const [submitted, setSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<ErrorBannerKind>("validation");
+  const [docErrors, setDocErrors] = useState<LegalDocErrors>({});
+
+  // Post-form authentication modal & draft resume state
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authEmail, setAuthEmail] = useState("");
+  const [authAgreedToTerms, setAuthAgreedToTerms] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authLinkSent, setAuthLinkSent] = useState(false);
+  const [authModalError, setAuthModalError] = useState<string | null>(null);
+  const [draftFilesPreserved, setDraftFilesPreserved] = useState(true);
+  const [draftLoaded, setDraftLoaded] = useState(false);
+  const [pendingAutoSubmit, setPendingAutoSubmit] = useState(false);
+  const [draftRestoredNotice, setDraftRestoredNotice] = useState<string | null>(null);
+
+  const showError = (message: string, kind: ErrorBannerKind = "validation") => {
+    setErrorKind(kind);
+    setErrorMessage(message);
+  };
+
+  const clearError = () => {
+    setErrorMessage(null);
+    setErrorKind("validation");
+  };
 
   const [formData, setFormData] = useState({
     name: "",
@@ -164,7 +270,7 @@ export default function RegisterClinic() {
   const [dtiSecDoc, setDtiSecDoc] = useState<UploadedDoc | null>(null);
   const dtiSecInputRef = useRef<HTMLInputElement>(null);
 
-  // 3. BIR Form 2303 Certificate (Optional / Recommended)
+  // 3. BIR Certificate of Registration (Form 2303) (Required)
   const [birDoc, setBirDoc] = useState<UploadedDoc | null>(null);
   const birInputRef = useRef<HTMLInputElement>(null);
 
@@ -197,19 +303,53 @@ export default function RegisterClinic() {
     if (logoInputRef.current) logoInputRef.current.value = "";
   };
 
-  // Generic document parser helper
-  const processDocumentFile = (file: File, setter: (doc: UploadedDoc) => void) => {
+  // Generic document parser helper with strict type/size validation & error handling
+  const processDocumentFile = (
+    file: File,
+    field: LegalDocField,
+    setter: (doc: UploadedDoc) => void,
+    inputRef: React.RefObject<HTMLInputElement | null>
+  ) => {
+    const validationError = validateLegalDocFile(file);
+    if (validationError) {
+      if (inputRef.current) inputRef.current.value = "";
+      setDocErrors((prev) => ({ ...prev, [field]: validationError }));
+      return;
+    }
+
     const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (inputRef.current) inputRef.current.value = "";
+      setDocErrors((prev) => ({
+        ...prev,
+        [field]: `Could not read your ${LEGAL_DOC_LABELS[field]} file. Please select the file again.`,
+      }));
+    };
     reader.onload = () => {
+      if (typeof reader.result !== "string") {
+        if (inputRef.current) inputRef.current.value = "";
+        setDocErrors((prev) => ({
+          ...prev,
+          [field]: `Could not read your ${LEGAL_DOC_LABELS[field]} file. Please select the file again.`,
+        }));
+        return;
+      }
       setter({
         file,
         name: file.name,
         size: file.size,
-        dataUrl: reader.result as string,
+        dataUrl: reader.result,
         isPdf,
       });
+      setDocErrors((prev) => {
+        if (!prev[field]) return prev;
+        const next = { ...prev };
+        delete next[field];
+        return next;
+      });
       setErrorMessage(null);
+      setErrorKind("validation");
     };
     reader.readAsDataURL(file);
   };
@@ -217,7 +357,7 @@ export default function RegisterClinic() {
   // Business Permit handlers
   const handlePermitChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) processDocumentFile(file, setBusinessPermit);
+    if (file) processDocumentFile(file, "businessPermit", setBusinessPermit, permitInputRef);
   };
   const clearPermit = () => {
     setBusinessPermit(null);
@@ -227,7 +367,7 @@ export default function RegisterClinic() {
   // DTI / SEC handlers
   const handleDtiSecChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) processDocumentFile(file, setDtiSecDoc);
+    if (file) processDocumentFile(file, "dtiSec", setDtiSecDoc, dtiSecInputRef);
   };
   const clearDtiSec = () => {
     setDtiSecDoc(null);
@@ -237,7 +377,7 @@ export default function RegisterClinic() {
   // BIR 2303 handlers
   const handleBirChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) processDocumentFile(file, setBirDoc);
+    if (file) processDocumentFile(file, "bir", setBirDoc, birInputRef);
   };
   const clearBir = () => {
     setBirDoc(null);
@@ -260,6 +400,7 @@ export default function RegisterClinic() {
       setErrorMessage(`Only ${availableSlots} more photo(s) could be added (max 5).`);
     } else {
       setErrorMessage(null);
+      setErrorKind("validation");
     }
 
     filesToAdd.forEach((file) => {
@@ -302,7 +443,7 @@ export default function RegisterClinic() {
 
   // Step Validation logic
   const validateStep = (stepNumber: number): boolean => {
-    setErrorMessage(null);
+    clearError();
 
     if (stepNumber === 1) {
       if (!formData.name.trim()) {
@@ -341,12 +482,38 @@ export default function RegisterClinic() {
     }
 
     if (stepNumber === 3) {
+      const nextDocErrors: LegalDocErrors = {};
+
       if (!businessPermit) {
-        setErrorMessage("Please upload a scanned copy or photo of your Mayor's / Business Permit.");
-        return false;
+        nextDocErrors.businessPermit = LEGAL_DOC_MISSING_MESSAGES.businessPermit;
+      } else {
+        const fileErr = validateLegalDocFile(businessPermit.file);
+        if (fileErr) nextDocErrors.businessPermit = fileErr;
       }
+
       if (!dtiSecDoc) {
-        setErrorMessage("Please upload your DTI Certificate (Sole Proprietor) or SEC Registration.");
+        nextDocErrors.dtiSec = LEGAL_DOC_MISSING_MESSAGES.dtiSec;
+      } else {
+        const fileErr = validateLegalDocFile(dtiSecDoc.file);
+        if (fileErr) nextDocErrors.dtiSec = fileErr;
+      }
+
+      if (!birDoc) {
+        nextDocErrors.bir = LEGAL_DOC_MISSING_MESSAGES.bir;
+      } else {
+        const fileErr = validateLegalDocFile(birDoc.file);
+        if (fileErr) nextDocErrors.bir = fileErr;
+      }
+
+      setDocErrors(nextDocErrors);
+
+      const errorList = Object.values(nextDocErrors).filter(Boolean) as string[];
+      if (errorList.length > 0) {
+        setErrorMessage(
+          errorList.length === 1
+            ? errorList[0]
+            : "Please upload all three required legal business documents before submitting."
+        );
         return false;
       }
       return true;
@@ -373,6 +540,7 @@ export default function RegisterClinic() {
   const handleGoToStep = (targetStep: number) => {
     if (targetStep < currentStep) {
       setErrorMessage(null);
+      setErrorKind("validation");
       setDirection(-1);
       setCurrentStep(targetStep);
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -386,8 +554,35 @@ export default function RegisterClinic() {
     }
   };
 
-  // Upload helper: uploads to Supabase storage or falls back safely
-  const uploadFileToStorage = async (file: File, folder: string): Promise<string> => {
+  // Private verification document uploader (permits, dti_sec, bir_2303 -> private clinic-verification-docs bucket)
+  const uploadVerificationDoc = async (
+    file: File,
+    folder: "permits" | "dti_sec" | "bir_2303",
+    userId: string,
+    field: LegalDocField
+  ): Promise<{ storedPath: string; objectPath: string }> => {
+    const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const objectPath = `${userId}/${folder}/${Date.now()}_${cleanName}`;
+
+    const { data: uploadData, error } = await supabase.storage
+      .from("clinic-verification-docs")
+      .upload(objectPath, file, { upsert: false });
+
+    const uploadedPath = uploadData?.path?.trim();
+    if (error || !uploadedPath) {
+      throw new Error(
+        `Failed to upload ${LEGAL_DOC_LABELS[field]}: ${error?.message || "Storage upload error"}`
+      );
+    }
+
+    return {
+      storedPath: `clinic-verification-docs/${uploadedPath}`,
+      objectPath: uploadedPath,
+    };
+  };
+
+  // Public branding/gallery uploader (logos, gallery -> public clinic-photos bucket)
+  const uploadFileToStorage = async (file: File, folder: "logos" | "gallery"): Promise<string> => {
     try {
       const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       const path = `${folder}/${Date.now()}_${cleanName}`;
@@ -418,62 +613,405 @@ export default function RegisterClinic() {
     return `doc://${folder}/${Date.now()}_${file.name}`;
   };
 
-  const handleRegister = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!validateStep(3)) return;
+  const resolveAuthenticatedUserId = async (): Promise<
+    | { status: "authenticated"; userId: string }
+    | { status: "unauthenticated"; message: string }
+    | { status: "recovery_failed"; message: string }
+  > => {
+    const isExpiredOrExpiring = (sess: Session | null | undefined): boolean => {
+      if (!sess?.access_token || !sess.user?.id) return true;
+      if (!sess.expires_at) return false;
+      return sess.expires_at * 1000 <= Date.now() + 60_000;
+    };
 
-    setErrorMessage(null);
+    const isInvalidSessionError = (
+      err: { message?: string; status?: number } | null | undefined
+    ): boolean => {
+      if (!err) return false;
+      const msg = (err.message || "").toLowerCase();
+      return (
+        msg.includes("auth session missing") ||
+        msg.includes("session missing") ||
+        msg.includes("invalid_grant") ||
+        msg.includes("refresh token not found") ||
+        msg.includes("invalid refresh token") ||
+        msg.includes("jwt expired")
+      );
+    };
+
+    const runSingleFlightRecovery = (): Promise<SessionRecoveryResult> => {
+      if (sessionRecoveryPromiseRef.current) {
+        return sessionRecoveryPromiseRef.current;
+      }
+
+      const recoveryPromise: Promise<SessionRecoveryResult> = (async () => {
+        try {
+          const { data: refreshData, error: refreshErr } =
+            await supabase.auth.refreshSession();
+          if (refreshData?.session?.user?.id) {
+            return { session: refreshData.session, error: null };
+          }
+
+          const { data: userData, error: userErr } = await supabase.auth.getUser();
+          if (userData?.user?.id) {
+            const { data: latestSessionData } = await supabase.auth.getSession();
+            if (latestSessionData?.session?.user?.id) {
+              return { session: latestSessionData.session, error: null };
+            }
+          }
+
+          return { session: null, error: refreshErr || userErr || null };
+        } catch (err: unknown) {
+          return {
+            session: null,
+            error: {
+              message:
+                err instanceof Error ? err.message : "Unable to refresh authentication session.",
+            },
+          };
+        }
+      })().finally(() => {
+        sessionRecoveryPromiseRef.current = null;
+      });
+
+      sessionRecoveryPromiseRef.current = recoveryPromise;
+      return recoveryPromise;
+    };
+
+    let currentSession: Session | null = null;
+    let sessionErr: { message?: string; status?: number } | null = null;
+
+    try {
+      const res = await supabase.auth.getSession();
+      currentSession = res.data?.session ?? null;
+      sessionErr = res.error ?? null;
+    } catch (err: unknown) {
+      sessionErr = {
+        message: err instanceof Error ? err.message : "Failed to read authentication session.",
+      };
+    }
+
+    // 1. Fast path: healthy active session directly from Supabase client
+    if (!sessionErr && currentSession?.user?.id && !isExpiredOrExpiring(currentSession)) {
+      return { status: "authenticated", userId: currentSession.user.id };
+    }
+
+    const contextSession = authSession?.user?.id ? authSession : null;
+    const hasSignedInContext = Boolean(contextSession || authUser?.id);
+    const shouldAttemptRecovery = Boolean(
+      currentSession?.user?.id || sessionErr || hasSignedInContext || authLoading
+    );
+
+    // 2. Recoverable path: attempt a single-flight safe session recovery without signing the user out
+    if (shouldAttemptRecovery) {
+      const recovered = await runSingleFlightRecovery();
+      if (recovered.session?.user?.id) {
+        return { status: "authenticated", userId: recovered.session.user.id };
+      }
+
+      const combinedErr = recovered.error || sessionErr;
+
+      // Fall back to a still-valid AuthContext session if getSession/refresh hit a transient issue
+      if (
+        contextSession?.user?.id &&
+        !isExpiredOrExpiring(contextSession) &&
+        !isInvalidSessionError(combinedErr)
+      ) {
+        return { status: "authenticated", userId: contextSession.user.id };
+      }
+
+      if (combinedErr && !isInvalidSessionError(combinedErr)) {
+        return {
+          status: "recovery_failed",
+          message:
+            "We couldn't verify or refresh your sign-in session due to a temporary connection issue. Please check your internet connection and try submitting again.",
+        };
+      }
+
+      if (hasSignedInContext && combinedErr && isInvalidSessionError(combinedErr)) {
+        return {
+          status: "unauthenticated",
+          message:
+            "Your sign-in session has expired. Please sign in to your DermAI account again before submitting clinic verification documents.",
+        };
+      }
+    }
+
+    // 3. Genuinely unauthenticated
+    return {
+      status: "unauthenticated",
+      message:
+        "Please sign in to your DermAI account before submitting clinic verification documents.",
+    };
+  };
+
+  // Restore any temporarily saved clinic registration draft (e.g., returning from Google OAuth or Magic Link)
+  useEffect(() => {
+    let cancelled = false;
+
+    async function restoreDraft() {
+      const loaded = await loadClinicRegistrationDraft();
+      if (cancelled) return;
+
+      if (!loaded) {
+        setDraftLoaded(true);
+        return;
+      }
+
+      const { draft, filesPreserved } = loaded;
+      setFormData(draft.formData);
+      setCurrentStep(Math.min(Math.max(draft.currentStep || 3, 1), 3));
+
+      const rebuildDoc = async (file: File | Blob | null): Promise<UploadedDoc | null> => {
+        if (!(file instanceof Blob)) return null;
+        const asFile =
+          file instanceof File ? file : new File([file], "document", { type: file.type });
+        if (validateLegalDocFile(asFile)) return null;
+        const dataUrl = await readFileAsDataUrl(asFile);
+        const isPdf =
+          asFile.type === "application/pdf" || asFile.name.toLowerCase().endsWith(".pdf");
+        return {
+          file: asFile,
+          name: asFile.name,
+          size: asFile.size,
+          dataUrl,
+          isPdf,
+        };
+      };
+
+      const [restoredPermit, restoredDtiSec, restoredBir, restoredLogoPreview, restoredPhotos] =
+        await Promise.all([
+          rebuildDoc(draft.businessPermitFile),
+          rebuildDoc(draft.dtiSecFile),
+          rebuildDoc(draft.birFile),
+          draft.logoFile instanceof Blob ? readFileAsDataUrl(draft.logoFile) : Promise.resolve(null),
+          Promise.all(
+            (draft.clinicPhotoFiles || []).slice(0, 5).map(async (f: File | Blob, idx) => {
+              if (!(f instanceof Blob)) return null;
+              const asFile =
+                f instanceof File ? f : new File([f], `photo_${idx + 1}.jpg`, { type: f.type });
+              const dataUrl = await readFileAsDataUrl(asFile);
+              return {
+                id: `restored-photo-${idx}-${Date.now()}`,
+                file: asFile,
+                name: asFile.name,
+                size: asFile.size,
+                dataUrl,
+              } as PhotoItem;
+            })
+          ),
+        ]);
+
+      if (cancelled) return;
+
+      if (restoredPermit) setBusinessPermit(restoredPermit);
+      if (restoredDtiSec) setDtiSecDoc(restoredDtiSec);
+      if (restoredBir) setBirDoc(restoredBir);
+      if (draft.logoFile instanceof File) {
+        setLogoFile(draft.logoFile);
+        if (restoredLogoPreview) setLogoPreview(restoredLogoPreview);
+      }
+      const validPhotos = restoredPhotos.filter((p): p is PhotoItem => Boolean(p));
+      if (validPhotos.length > 0) setClinicPhotos(validPhotos);
+
+      const allThreeRestored = Boolean(restoredPermit && restoredDtiSec && restoredBir);
+      const isResumeParam = searchParams.get("resume") === "1";
+
+      if (allThreeRestored && (draft.autoResumeSubmit || isResumeParam)) {
+        setDraftRestoredNotice(
+          "Your clinic information and all 3 required legal documents were preserved across sign-in."
+        );
+        setPendingAutoSubmit(true);
+      } else if (!filesPreserved || !allThreeRestored) {
+        setCurrentStep(3);
+        setDraftRestoredNotice(
+          "Your clinic details were restored, but your browser could not keep the selected files across sign-in. Please re-select your 3 legal documents below and click Submit."
+        );
+        setPendingAutoSubmit(false);
+      }
+
+      setDraftLoaded(true);
+    }
+
+    restoreDraft();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const executeRegistrationSubmission = async () => {
+    if (isSubmitting || submitted) return;
+    if (!validateStep(1)) {
+      setDirection(-1);
+      setCurrentStep(1);
+      return;
+    }
+    if (!validateStep(2)) {
+      setDirection(-1);
+      setCurrentStep(2);
+      return;
+    }
+    if (!validateStep(3) || !businessPermit || !dtiSecDoc || !birDoc) return;
+
+    clearError();
+    setDocErrors({});
     setIsSubmitting(true);
-    setSubmitStatus("Preparing verification package...");
+    setSubmitStatus("Verifying your account session...");
 
     const servicesList = formData.servicesOffered
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const uploadedVerificationObjectPaths: string[] = [];
+
     try {
-      const { data: { session } } = await supabase.auth.getSession();
+      const authCheck = await resolveAuthenticatedUserId();
+      if (authCheck.status === "unauthenticated") {
+        const saved = await saveClinicRegistrationDraft({
+          formData,
+          currentStep: 3,
+          logoFile,
+          businessPermitFile: businessPermit.file,
+          dtiSecFile: dtiSecDoc.file,
+          birFile: birDoc.file,
+          clinicPhotoFiles: clinicPhotos.map((p) => p.file),
+          autoResumeSubmit: true,
+        });
+        setDraftFilesPreserved(saved.filesPreserved);
+        if (!authEmail && formData.email.trim()) {
+          setAuthEmail(formData.email.trim());
+        }
+        setAuthModalError(null);
+        setAuthLinkSent(false);
+        setShowAuthModal(true);
+        return;
+      }
+      if (authCheck.status === "recovery_failed") {
+        showError(authCheck.message, "session");
+        return;
+      }
+      const userId = authCheck.userId;
+      setShowAuthModal(false);
+      setSubmitStatus("Preparing verification package...");
       const feeNum = parseFloat(formData.consultationFee);
 
-      // Parallelize file uploads for ultra-fast instant submission
+      // Parallelize file uploads: legal docs go privately to clinic-verification-docs; logo & gallery stay in public clinic-photos
       setSubmitStatus("Uploading legal verification documents & gallery...");
 
       const [
-        uploadedLogoUrl,
-        uploadedPermitUrl,
-        uploadedDtiSecUrl,
-        uploadedBirUrl,
-        ...uploadedPhotos
-      ] = await Promise.all([
+        permitUploadRes,
+        dtiSecUploadRes,
+        birUploadRes,
+        logoUploadRes,
+        ...photoUploadResList
+      ] = await Promise.allSettled([
+        uploadVerificationDoc(businessPermit.file, "permits", userId, "businessPermit"),
+        uploadVerificationDoc(dtiSecDoc.file, "dti_sec", userId, "dtiSec"),
+        uploadVerificationDoc(birDoc.file, "bir_2303", userId, "bir"),
         logoFile ? uploadFileToStorage(logoFile, "logos") : Promise.resolve(null),
-        businessPermit ? uploadFileToStorage(businessPermit.file, "permits") : Promise.resolve(null),
-        dtiSecDoc ? uploadFileToStorage(dtiSecDoc.file, "dti_sec") : Promise.resolve(null),
-        birDoc ? uploadFileToStorage(birDoc.file, "bir_2303") : Promise.resolve(null),
         ...clinicPhotos.map((p) => uploadFileToStorage(p.file, "gallery")),
       ]);
 
-      const uploadedPhotoUrls: string[] = (uploadedPhotos as (string | null)[]).filter(Boolean) as string[];
-
-      // Determine effective owner user ID
-      let effectiveOwnerId: string | null = null;
-      if (session?.user?.id) {
-        try {
-          const { data: userRow } = await supabase
-            .from("user")
-            .select("user_id")
-            .eq("user_id", session.user.id)
-            .maybeSingle();
-          if (userRow?.user_id) {
-            effectiveOwnerId = userRow.user_id;
-          }
-        } catch {
-          effectiveOwnerId = null;
-        }
+      const uploadFailures: LegalDocErrors = {};
+      if (permitUploadRes.status === "fulfilled") {
+        uploadedVerificationObjectPaths.push(permitUploadRes.value.objectPath);
+      } else {
+        uploadFailures.businessPermit =
+          permitUploadRes.reason instanceof Error
+            ? permitUploadRes.reason.message
+            : `Failed to upload ${LEGAL_DOC_LABELS.businessPermit}.`;
       }
 
-      // Try calling register_new_clinic RPC first
+      if (dtiSecUploadRes.status === "fulfilled") {
+        uploadedVerificationObjectPaths.push(dtiSecUploadRes.value.objectPath);
+      } else {
+        uploadFailures.dtiSec =
+          dtiSecUploadRes.reason instanceof Error
+            ? dtiSecUploadRes.reason.message
+            : `Failed to upload ${LEGAL_DOC_LABELS.dtiSec}.`;
+      }
+
+      if (birUploadRes.status === "fulfilled") {
+        uploadedVerificationObjectPaths.push(birUploadRes.value.objectPath);
+      } else {
+        uploadFailures.bir =
+          birUploadRes.reason instanceof Error
+            ? birUploadRes.reason.message
+            : `Failed to upload ${LEGAL_DOC_LABELS.bir}.`;
+      }
+
+      const uploadErrorMessages = Object.values(uploadFailures).filter(Boolean) as string[];
+      if (uploadErrorMessages.length > 0) {
+        setDocErrors(uploadFailures);
+        throw new Error(
+          uploadErrorMessages.length === 1
+            ? uploadErrorMessages[0]
+            : `Failed to upload required legal documents: ${uploadErrorMessages.join(" ")}`
+        );
+      }
+
+      const uploadedPermitUrl =
+        permitUploadRes.status === "fulfilled" ? permitUploadRes.value.storedPath.trim() : "";
+      const uploadedDtiSecUrl =
+        dtiSecUploadRes.status === "fulfilled" ? dtiSecUploadRes.value.storedPath.trim() : "";
+      const uploadedBirUrl =
+        birUploadRes.status === "fulfilled" ? birUploadRes.value.storedPath.trim() : "";
+
+      if (!uploadedPermitUrl || !uploadedDtiSecUrl || !uploadedBirUrl) {
+        throw new Error(
+          "All three required legal business documents must finish uploading before clinic registration can be saved."
+        );
+      }
+
+      const uploadedLogoUrl = logoUploadRes.status === "fulfilled" ? logoUploadRes.value : null;
+      const uploadedPhotoUrls: string[] = photoUploadResList
+        .map((res) => (res.status === "fulfilled" ? res.value : null))
+        .filter((u): u is string => Boolean(u));
+
+      // Ensure the authenticated user has a public.user row so register_new_clinic binds
+      // ownership to auth.uid() server-side and executes the patient -> clinic role transition.
+      let effectiveOwnerId: string | null = null;
+      try {
+        const { data: userRow } = await supabase
+          .from("user")
+          .select("user_id")
+          .eq("user_id", userId)
+          .maybeSingle();
+
+        if (userRow?.user_id) {
+          effectiveOwnerId = userRow.user_id;
+        } else {
+          const activeUser = authSession?.user || authUser;
+          const activeEmail = activeUser?.email || formData.email.trim();
+          const activeName =
+            activeUser?.user_metadata?.full_name ||
+            activeUser?.user_metadata?.name ||
+            activeEmail.split("@")[0] ||
+            "Clinic Owner";
+
+          const { error: seedUserErr } = await supabase.from("user").upsert({
+            user_id: userId,
+            email: activeEmail,
+            full_name: activeName,
+            role: "patient",
+            account_status: "active",
+          });
+
+          if (!seedUserErr) {
+            effectiveOwnerId = userId;
+          }
+        }
+      } catch {
+        effectiveOwnerId = null;
+      }
+
+      // Call register_new_clinic RPC (binds clinic ownership to auth.uid() on the server)
       setSubmitStatus("Registering clinic in database...");
       let createdClinicId: string | null = null;
+      let persistenceErrorMessage: string | null = null;
 
       let { data: rpcClinicId, error: rpcErr } = await supabase.rpc("register_new_clinic", {
         p_name: formData.name.trim(),
@@ -488,12 +1026,12 @@ export default function RegisterClinic() {
         p_open_time: formData.openTime || "08:00",
         p_close_time: formData.closeTime || "17:00",
         p_logo_url: uploadedLogoUrl || logoPreview || null,
-        p_business_permit_url: uploadedPermitUrl || businessPermit?.dataUrl || null,
-        p_business_permit_name: businessPermit?.name || null,
-        p_dti_sec_url: uploadedDtiSecUrl || dtiSecDoc?.dataUrl || null,
-        p_dti_sec_name: dtiSecDoc?.name || null,
-        p_bir_url: uploadedBirUrl || birDoc?.dataUrl || null,
-        p_bir_name: birDoc?.name || null,
+        p_business_permit_url: uploadedPermitUrl,
+        p_business_permit_name: businessPermit.name,
+        p_dti_sec_url: uploadedDtiSecUrl,
+        p_dti_sec_name: dtiSecDoc.name,
+        p_bir_url: uploadedBirUrl,
+        p_bir_name: birDoc.name,
         p_photos: uploadedPhotoUrls,
         p_owner_user_id: effectiveOwnerId,
         p_latitude: formData.latitude ?? null,
@@ -514,85 +1052,28 @@ export default function RegisterClinic() {
           consultation_fee: isNaN(feeNum) ? 500 : feeNum,
           description: formData.description.trim() || null,
           logo_url: uploadedLogoUrl || logoPreview || null,
-          business_permit_url: uploadedPermitUrl || businessPermit?.dataUrl || null,
-          business_permit_name: businessPermit?.name || null,
-          dti_sec_url: uploadedDtiSecUrl || dtiSecDoc?.dataUrl || null,
-          dti_sec_name: dtiSecDoc?.name || null,
-          bir_url: uploadedBirUrl || birDoc?.dataUrl || null,
-          bir_name: birDoc?.name || null,
+          business_permit_url: uploadedPermitUrl,
+          business_permit_name: businessPermit.name,
+          dti_sec_url: uploadedDtiSecUrl,
+          dti_sec_name: dtiSecDoc.name,
+          bir_url: uploadedBirUrl,
+          bir_name: birDoc.name,
           latitude: formData.latitude ?? null,
           longitude: formData.longitude ?? null,
           status: "pending",
+          owner_user_id: effectiveOwnerId || userId,
         };
-        if (effectiveOwnerId) {
-          insertPayload.owner_user_id = effectiveOwnerId;
-        }
 
-        let { data: newClinic, error: clinicErr } = await supabase
+        const { data: newClinic, error: clinicErr } = await supabase
           .from("clinic")
           .insert(insertPayload)
           .select("clinic_id")
           .maybeSingle();
 
-        if (clinicErr) {
-          console.warn("Direct clinic insert initial error:", clinicErr.message);
-          // 1. Try removing owner_user_id
-          const payloadNoOwner = { ...insertPayload };
-          delete payloadNoOwner.owner_user_id;
-          let retryRes = await supabase
-            .from("clinic")
-            .insert(payloadNoOwner)
-            .select("clinic_id")
-            .maybeSingle();
-
-          // 2. Try with core standard columns only (in case new columns are not migrated yet)
-          if (retryRes.error) {
-            console.warn("Retrying with core columns only:", retryRes.error.message);
-            const corePayload: Record<string, any> = {
-              name: insertPayload.name,
-              address: insertPayload.address,
-              district: insertPayload.district,
-              specialization: insertPayload.specialization,
-              email: insertPayload.email,
-              phone: insertPayload.phone,
-              consultation_fee: insertPayload.consultation_fee,
-              description: insertPayload.description,
-              logo_url: insertPayload.logo_url,
-              business_permit_url: insertPayload.business_permit_url,
-              business_permit_name: insertPayload.business_permit_name,
-              status: "pending",
-            };
-            retryRes = await supabase
-              .from("clinic")
-              .insert(corePayload)
-              .select("clinic_id")
-              .maybeSingle();
-          }
-
-          // 3. Fallback to bare minimal legacy columns
-          if (retryRes.error) {
-            console.warn("Retrying with bare minimal columns:", retryRes.error.message);
-            const minimalPayload: Record<string, any> = {
-              name: formData.name.trim(),
-              district: formData.address.trim(),
-              specialization: formData.specialization || "General Dermatology",
-              email: formData.email.trim(),
-              phone: formData.phone.trim(),
-              address: formData.address.trim(),
-              status: "pending",
-            };
-            retryRes = await supabase
-              .from("clinic")
-              .insert(minimalPayload)
-              .select("clinic_id")
-              .maybeSingle();
-          }
-
-          newClinic = retryRes.data;
-          clinicErr = retryRes.error;
-        }
-
-        if (newClinic?.clinic_id) {
+        if (clinicErr || !newClinic?.clinic_id) {
+          persistenceErrorMessage =
+            clinicErr?.message || rpcErr?.message || "Database could not save your clinic record.";
+        } else {
           createdClinicId = newClinic.clinic_id;
 
           if (servicesList.length > 0) {
@@ -625,7 +1106,13 @@ export default function RegisterClinic() {
         }
       }
 
-      const clinicId = createdClinicId || `temp_${Date.now()}`;
+      if (!createdClinicId) {
+        throw new Error(
+          `Failed to save clinic registration: ${persistenceErrorMessage || "Please try again."}`
+        );
+      }
+
+      const clinicId = createdClinicId;
 
       // Local storage snapshot
       try {
@@ -645,12 +1132,12 @@ export default function RegisterClinic() {
           servicesOffered: formData.servicesOffered.trim(),
           description: formData.description.trim(),
           logo: uploadedLogoUrl || logoPreview || "",
-          businessPermitUrl: uploadedPermitUrl || businessPermit?.dataUrl || "",
-          businessPermitName: businessPermit?.name || "",
-          dtiSecUrl: uploadedDtiSecUrl || dtiSecDoc?.dataUrl || "",
-          dtiSecName: dtiSecDoc?.name || "",
-          birUrl: uploadedBirUrl || birDoc?.dataUrl || "",
-          birName: birDoc?.name || "",
+          businessPermitUrl: uploadedPermitUrl,
+          businessPermitName: businessPermit.name,
+          dtiSecUrl: uploadedDtiSecUrl,
+          dtiSecName: dtiSecDoc.name,
+          birUrl: uploadedBirUrl,
+          birName: birDoc.name,
           clinicPhotos: uploadedPhotoUrls.length > 0 ? uploadedPhotoUrls : clinicPhotos.map((p) => p.dataUrl),
           latitude: formData.latitude,
           longitude: formData.longitude,
@@ -671,13 +1158,14 @@ export default function RegisterClinic() {
         console.warn("Could not cache application locally:", storeErr);
       }
 
-      // Update role if signed in
-      if (session?.user?.id) {
+      // Ensure patient -> clinic role transition & local cache sync
+      if (userId) {
         try {
           await supabase
             .from("user")
             .update({ role: "clinic" })
-            .eq("user_id", session.user.id);
+            .eq("user_id", userId);
+          localStorage.setItem(`derm_role_${userId}`, "clinic");
         } catch {}
       }
 
@@ -692,15 +1180,129 @@ export default function RegisterClinic() {
         console.warn("Could not dispatch admin clinic notification:", notifErr);
       }
 
+      await clearClinicRegistrationDraft();
+      clearPendingClinicRegistrationAuth();
+      setDraftRestoredNotice(null);
 
       window.scrollTo({ top: 0, left: 0, behavior: "instant" });
       setSubmitted(true);
     } catch (err: any) {
-      console.error("Error submitting clinic registration:", err.message);
-      setErrorMessage("Something went wrong during submission. Please check your connection and try again.");
+      if (uploadedVerificationObjectPaths.length > 0) {
+        try {
+          await supabase.storage
+            .from("clinic-verification-docs")
+            .remove(uploadedVerificationObjectPaths);
+        } catch (cleanupErr) {
+          console.warn("Failed to clean up verification documents after registration error:", cleanupErr);
+        }
+      }
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Something went wrong during submission. Please check your connection and try again.";
+      console.error("Error submitting clinic registration:", message);
+      showError(message, "submission");
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  // Auto-resume submission once authentication completes (either after OAuth/Magic Link return or in-tab session sync)
+  useEffect(() => {
+    if (authLoading || !isAuthenticated || submitted || isSubmitting) return;
+
+    if (showAuthModal) {
+      clearPendingClinicRegistrationAuth();
+      setShowAuthModal(false);
+      if (businessPermit && dtiSecDoc && birDoc && !hasAutoResumedRef.current) {
+        hasAutoResumedRef.current = true;
+        void executeRegistrationSubmission();
+      }
+      return;
+    }
+
+    if (
+      draftLoaded &&
+      pendingAutoSubmit &&
+      businessPermit &&
+      dtiSecDoc &&
+      birDoc &&
+      !hasAutoResumedRef.current
+    ) {
+      hasAutoResumedRef.current = true;
+      setPendingAutoSubmit(false);
+      clearPendingClinicRegistrationAuth();
+      if (searchParams.get("resume") === "1") {
+        setSearchParams({}, { replace: true });
+      }
+      void executeRegistrationSubmission();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    authLoading,
+    isAuthenticated,
+    showAuthModal,
+    draftLoaded,
+    pendingAutoSubmit,
+    businessPermit,
+    dtiSecDoc,
+    birDoc,
+    submitted,
+    isSubmitting,
+  ]);
+
+  const handleRegister = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (currentStep < 3) {
+      handleNextStep();
+      return;
+    }
+    hasAutoResumedRef.current = false;
+    await executeRegistrationSubmission();
+  };
+
+  const handleModalGoogleSignIn = async () => {
+    if (!authAgreedToTerms) {
+      setAuthModalError("Please agree to the DermAI User Agreement and Privacy Policy to continue.");
+      return;
+    }
+    setAuthModalError(null);
+    setAuthSubmitting(true);
+    try {
+      localStorage.setItem("dermai_user_agreement_accepted", new Date().toISOString());
+    } catch {}
+    markPendingClinicRegistrationAuth();
+    const { error } = await signInWithGoogle();
+    if (error) {
+      setAuthSubmitting(false);
+      setAuthModalError(error);
+    }
+  };
+
+  const handleModalMagicLinkSignIn = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const targetEmail = authEmail.trim();
+    if (!targetEmail || !targetEmail.includes("@")) {
+      setAuthModalError("Please enter a valid email address for your DermAI account.");
+      return;
+    }
+    if (!authAgreedToTerms) {
+      setAuthModalError("Please agree to the DermAI User Agreement and Privacy Policy to continue.");
+      return;
+    }
+    setAuthModalError(null);
+    setAuthSubmitting(true);
+    try {
+      localStorage.setItem("dermai_user_agreement_accepted", new Date().toISOString());
+    } catch {}
+    markPendingClinicRegistrationAuth();
+    const { error } = await signInWithMagicLink(targetEmail);
+    setAuthSubmitting(false);
+    if (error) {
+      setAuthModalError("We couldn't send a sign-in link. Please check your email and try again.");
+      return;
+    }
+    setAuthLinkSent(true);
   };
 
   // SUCCESS SCREEN
@@ -725,7 +1327,7 @@ export default function RegisterClinic() {
             Application Received!
           </h1>
           <p className="text-sm text-slate-600 mb-8 leading-relaxed">
-            Thank you for submitting <strong>{formData.name}</strong> for accreditation on DermAI. Our administration team will review your Mayor's Permit and DTI/SEC credentials.
+            Thank you for submitting <strong>{formData.name}</strong> for accreditation on DermAI. Our administration team will review your Mayor's Permit, DTI/SEC, and BIR Form 2303 credentials.
           </p>
 
           <div className="bg-slate-50 border border-slate-100 rounded-2xl p-5 mb-8 text-left space-y-3">
@@ -784,6 +1386,180 @@ export default function RegisterClinic() {
 
   return (
     <div className="min-h-screen bg-white text-slate-900 flex flex-col justify-between selection:bg-magenta-500 selection:text-white relative">
+      {/* SIGN-IN / CREATE ACCOUNT MODAL ON SUBMIT FOR UNAUTHENTICATED VISITORS */}
+      <AnimatePresence>
+        {showAuthModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[9999] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2 }}
+              className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 sm:p-7 relative"
+            >
+              <button
+                type="button"
+                aria-label="Close sign-in dialog"
+                onClick={() => {
+                  setShowAuthModal(false);
+                  setAuthModalError(null);
+                  setAuthLinkSent(false);
+                }}
+                className="absolute top-4 right-4 p-2 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+
+              <div className="flex items-center gap-2.5 text-magenta-600 mb-2">
+                <ShieldCheck className="w-5 h-5 text-magenta-500" />
+                <span className="text-xs font-semibold uppercase tracking-wider">
+                  Final Step — Verify Clinic Owner Account
+                </span>
+              </div>
+
+              <h3 className="text-lg font-display font-bold text-slate-900 mb-1.5">
+                Sign in or create an account to submit
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed mb-4">
+                {draftFilesPreserved
+                  ? "Your clinic details and all 3 legal verification documents are saved safely. Sign in to attach ownership to your account and complete submission — no patient profile setup required."
+                  : "Your clinic text details are saved. Sign in to attach ownership to your account — no patient profile setup required (you may need to re-select your 3 document files if redirected)."}
+              </p>
+
+              {authModalError && (
+                <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                  <span>{authModalError}</span>
+                </div>
+              )}
+
+              {authLinkSent ? (
+                <div className="py-4 text-center space-y-3">
+                  <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-100 flex items-center justify-center mx-auto">
+                    <Mail className="w-6 h-6 text-emerald-600" />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-900">Check your inbox</p>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    We sent a sign-in link to <strong>{authEmail.trim()}</strong>. Click the link to sign in — your clinic application will resume and submit automatically.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setAuthLinkSent(false)}
+                    className="text-xs font-semibold text-magenta-600 hover:text-magenta-700 cursor-pointer"
+                  >
+                    Use a different email
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Terms & Privacy acceptance */}
+                  <div className="flex items-start gap-2.5 mb-4 p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <input
+                      id="clinic-reg-auth-terms"
+                      type="checkbox"
+                      checked={authAgreedToTerms}
+                      onChange={(e) => {
+                        setAuthAgreedToTerms(e.target.checked);
+                        if (e.target.checked) setAuthModalError(null);
+                      }}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-magenta-600 focus:ring-magenta-500 cursor-pointer accent-[#85134a]"
+                    />
+                    <label
+                      htmlFor="clinic-reg-auth-terms"
+                      className="text-xs text-slate-600 leading-relaxed select-none"
+                    >
+                      I agree to the DermAI{" "}
+                      <Link
+                        to="/terms-of-service"
+                        target="_blank"
+                        className="font-semibold text-magenta-600 hover:text-magenta-700 underline"
+                      >
+                        User Agreement
+                      </Link>{" "}
+                      and{" "}
+                      <Link
+                        to="/privacy-policy"
+                        target="_blank"
+                        className="font-semibold text-magenta-600 hover:text-magenta-700 underline"
+                      >
+                        Privacy Policy
+                      </Link>
+                      .
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={authSubmitting}
+                    onClick={handleModalGoogleSignIn}
+                    className="w-full flex items-center justify-center gap-2 border border-magenta-200 bg-magenta-50/60 hover:bg-magenta-50 rounded-full py-2.5 text-sm font-semibold text-slate-800 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {authSubmitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-magenta-600" />
+                    ) : (
+                      <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                        <path fill="#4285F4" d="M23.52 12.27c0-.85-.08-1.67-.22-2.45H12v4.64h6.47c-.28 1.5-1.13 2.78-2.4 3.63v3h3.88c2.27-2.09 3.57-5.17 3.57-8.82Z" />
+                        <path fill="#34A853" d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.88-3c-1.08.72-2.46 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.26v3.11C3.24 21.3 7.29 24 12 24Z" />
+                        <path fill="#FBBC05" d="M5.27 14.28A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.37-2.28V6.61H1.26A11.96 11.96 0 0 0 0 12c0 1.93.46 3.76 1.26 5.39l4.01-3.11Z" />
+                        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0 7.29 0 3.24 2.7 1.26 6.61l4.01 3.11C6.22 6.86 8.87 4.75 12 4.75Z" />
+                      </svg>
+                    )}
+                    Continue with Google
+                  </button>
+
+                  <div className="flex items-center gap-3 my-4">
+                    <span className="flex-1 h-px bg-slate-200" />
+                    <span className="text-[11px] text-slate-400">or continue with email</span>
+                    <span className="flex-1 h-px bg-slate-200" />
+                  </div>
+
+                  <form onSubmit={handleModalMagicLinkSignIn} className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="clinic-reg-auth-email"
+                        className="block text-[11px] font-semibold text-slate-700 uppercase tracking-wider mb-1"
+                      >
+                        Account Email
+                      </label>
+                      <input
+                        id="clinic-reg-auth-email"
+                        type="email"
+                        value={authEmail}
+                        onChange={(e) => setAuthEmail(e.target.value)}
+                        placeholder="owner@yourclinic.com"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-magenta-500 focus:ring-2 focus:ring-magenta-500/10"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={authSubmitting}
+                      className="w-full py-2.5 px-4 rounded-full bg-magenta-500 hover:bg-magenta-600 text-white text-sm font-semibold transition-colors shadow-sm cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
+                    >
+                      {authSubmitting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Sending Sign-In Link...
+                        </>
+                      ) : (
+                        <>
+                          Send Sign-In Link &amp; Submit
+                          <ArrowRight className="w-4 h-4" />
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </>
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* MINIMAL PROCESSING MODAL OVERLAY */}
       <AnimatePresence>
         {isSubmitting && (
@@ -952,6 +1728,26 @@ export default function RegisterClinic() {
           </div>
         </div>
 
+        {/* Restored Draft Notice after Authentication */}
+        {draftRestoredNotice && (
+          <div
+            role="status"
+            className="mb-6 p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-start gap-3 text-emerald-800 text-xs font-medium shadow-sm"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+            <div className="flex-1">
+              <p>{draftRestoredNotice}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDraftRestoredNotice(null)}
+              className="text-emerald-500 hover:text-emerald-700 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* Global Error Alert */}
         {errorMessage && (
           <motion.div
@@ -961,12 +1757,30 @@ export default function RegisterClinic() {
           >
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
             <div className="flex-1">
-              <p className="font-semibold mb-0.5">Please check the required information:</p>
+              <p className="font-semibold mb-0.5">
+                {errorKind === "auth"
+                  ? "Account sign-in required:"
+                  : errorKind === "session"
+                  ? "Unable to verify your session:"
+                  : errorKind === "submission"
+                  ? "Registration submission failed:"
+                  : "Please check the required information:"}
+              </p>
               <p>{errorMessage}</p>
+              {errorKind === "auth" && (
+                <Link
+                  to="/login"
+                  state={{ from: "/register-clinic" }}
+                  className="inline-flex items-center gap-1 mt-2 font-semibold text-magenta-700 underline underline-offset-2 hover:text-magenta-800"
+                >
+                  Sign in to your DermAI account
+                  <ArrowRight className="w-3 h-3" />
+                </Link>
+              )}
             </div>
             <button
               type="button"
-              onClick={() => setErrorMessage(null)}
+              onClick={clearError}
               className="text-rose-400 hover:text-rose-600 cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -1387,9 +2201,9 @@ export default function RegisterClinic() {
                       <label className="block text-xs font-semibold text-slate-700">
                         1. Mayor's / Business Permit <span className="text-rose-500">*</span>
                       </label>
-                      {businessPermit && (
-                        <span className="text-[11px] font-semibold text-emerald-600 flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> File attached
+                      {businessPermit && !docErrors.businessPermit && (
+                        <span className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
+                          <FileCheck className="w-3.5 h-3.5 text-magenta-600" /> Selected — uploads on submit
                         </span>
                       )}
                     </div>
@@ -1403,7 +2217,13 @@ export default function RegisterClinic() {
                     />
 
                     {businessPermit ? (
-                      <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                      <div
+                        className={`flex items-center justify-between p-3.5 rounded-2xl border ${
+                          docErrors.businessPermit
+                            ? "bg-rose-50/40 border-rose-300"
+                            : "bg-slate-50 border-slate-200"
+                        }`}
+                      >
                         <div className="flex items-center gap-3 overflow-hidden">
                           <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center border border-slate-200 shrink-0">
                             {businessPermit.isPdf ? (
@@ -1445,9 +2265,13 @@ export default function RegisterClinic() {
                         onDrop={(e: DragEvent) => {
                           e.preventDefault();
                           const f = e.dataTransfer.files?.[0];
-                          if (f) processDocumentFile(f, setBusinessPermit);
+                          if (f) processDocumentFile(f, "businessPermit", setBusinessPermit, permitInputRef);
                         }}
-                        className="border-2 border-dashed border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30 rounded-2xl p-4 text-center cursor-pointer transition-all group"
+                        className={`border-2 border-dashed rounded-2xl p-4 text-center cursor-pointer transition-all group ${
+                          docErrors.businessPermit
+                            ? "border-rose-300 bg-rose-50/40 hover:border-rose-400"
+                            : "border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30"
+                        }`}
                       >
                         <Upload className="w-6 h-6 text-slate-400 mx-auto mb-1.5 group-hover:text-magenta-600 transition-colors" />
                         <p className="text-xs font-semibold text-slate-900 group-hover:text-magenta-600">
@@ -1458,6 +2282,12 @@ export default function RegisterClinic() {
                         </p>
                       </div>
                     )}
+                    {docErrors.businessPermit && (
+                      <p role="alert" className="mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-600">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{docErrors.businessPermit}</span>
+                      </p>
+                    )}
                   </div>
 
                   {/* 2. DTI Certificate or SEC Registration (Required) */}
@@ -1466,9 +2296,9 @@ export default function RegisterClinic() {
                       <label className="block text-xs font-semibold text-slate-700">
                         2. DTI Certificate (Sole Proprietor) or SEC Registration (Corporation) <span className="text-rose-500">*</span>
                       </label>
-                      {dtiSecDoc && (
-                        <span className="text-[11px] font-semibold text-emerald-600 flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> File attached
+                      {dtiSecDoc && !docErrors.dtiSec && (
+                        <span className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
+                          <FileCheck className="w-3.5 h-3.5 text-magenta-600" /> Selected — uploads on submit
                         </span>
                       )}
                     </div>
@@ -1482,7 +2312,13 @@ export default function RegisterClinic() {
                     />
 
                     {dtiSecDoc ? (
-                      <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                      <div
+                        className={`flex items-center justify-between p-3.5 rounded-2xl border ${
+                          docErrors.dtiSec
+                            ? "bg-rose-50/40 border-rose-300"
+                            : "bg-slate-50 border-slate-200"
+                        }`}
+                      >
                         <div className="flex items-center gap-3 overflow-hidden">
                           <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center border border-slate-200 shrink-0">
                             {dtiSecDoc.isPdf ? (
@@ -1524,9 +2360,13 @@ export default function RegisterClinic() {
                         onDrop={(e: DragEvent) => {
                           e.preventDefault();
                           const f = e.dataTransfer.files?.[0];
-                          if (f) processDocumentFile(f, setDtiSecDoc);
+                          if (f) processDocumentFile(f, "dtiSec", setDtiSecDoc, dtiSecInputRef);
                         }}
-                        className="border-2 border-dashed border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30 rounded-2xl p-4 text-center cursor-pointer transition-all group"
+                        className={`border-2 border-dashed rounded-2xl p-4 text-center cursor-pointer transition-all group ${
+                          docErrors.dtiSec
+                            ? "border-rose-300 bg-rose-50/40 hover:border-rose-400"
+                            : "border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30"
+                        }`}
                       >
                         <Upload className="w-6 h-6 text-slate-400 mx-auto mb-1.5 group-hover:text-magenta-600 transition-colors" />
                         <p className="text-xs font-semibold text-slate-900 group-hover:text-magenta-600">
@@ -1537,17 +2377,23 @@ export default function RegisterClinic() {
                         </p>
                       </div>
                     )}
+                    {docErrors.dtiSec && (
+                      <p role="alert" className="mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-600">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{docErrors.dtiSec}</span>
+                      </p>
+                    )}
                   </div>
 
-                  {/* 3. BIR Form 2303 Certificate (Optional / Recommended) */}
+                  {/* 3. BIR Certificate of Registration (Form 2303) (Required) */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <label className="block text-xs font-semibold text-slate-700">
-                        3. BIR Certificate of Registration (Form 2303) <span className="text-slate-400 font-normal">(Optional)</span>
+                        3. BIR Certificate of Registration (Form 2303) <span className="text-rose-500">*</span>
                       </label>
-                      {birDoc && (
-                        <span className="text-[11px] font-semibold text-emerald-600 flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> File attached
+                      {birDoc && !docErrors.bir && (
+                        <span className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
+                          <FileCheck className="w-3.5 h-3.5 text-magenta-600" /> Selected — uploads on submit
                         </span>
                       )}
                     </div>
@@ -1561,7 +2407,13 @@ export default function RegisterClinic() {
                     />
 
                     {birDoc ? (
-                      <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                      <div
+                        className={`flex items-center justify-between p-3.5 rounded-2xl border ${
+                          docErrors.bir
+                            ? "bg-rose-50/40 border-rose-300"
+                            : "bg-slate-50 border-slate-200"
+                        }`}
+                      >
                         <div className="flex items-center gap-3 overflow-hidden">
                           <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center border border-slate-200 shrink-0">
                             {birDoc.isPdf ? (
@@ -1603,9 +2455,13 @@ export default function RegisterClinic() {
                         onDrop={(e: DragEvent) => {
                           e.preventDefault();
                           const f = e.dataTransfer.files?.[0];
-                          if (f) processDocumentFile(f, setBirDoc);
+                          if (f) processDocumentFile(f, "bir", setBirDoc, birInputRef);
                         }}
-                        className="border-2 border-dashed border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30 rounded-2xl p-4 text-center cursor-pointer transition-all group"
+                        className={`border-2 border-dashed rounded-2xl p-4 text-center cursor-pointer transition-all group ${
+                          docErrors.bir
+                            ? "border-rose-300 bg-rose-50/40 hover:border-rose-400"
+                            : "border-slate-200 bg-slate-50/50 hover:border-magenta-400 hover:bg-magenta-50/30"
+                        }`}
                       >
                         <Upload className="w-6 h-6 text-slate-400 mx-auto mb-1.5 group-hover:text-magenta-600 transition-colors" />
                         <p className="text-xs font-semibold text-slate-900 group-hover:text-magenta-600">
@@ -1615,6 +2471,12 @@ export default function RegisterClinic() {
                           PDF, PNG, JPG, WEBP up to 10 MB
                         </p>
                       </div>
+                    )}
+                    {docErrors.bir && (
+                      <p role="alert" className="mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-600">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{docErrors.bir}</span>
+                      </p>
                     )}
                   </div>
 
@@ -1737,6 +2599,7 @@ export default function RegisterClinic() {
 
               {currentStep < 3 ? (
                 <button
+                  key="register-clinic-next-step"
                   type="button"
                   onClick={handleNextStep}
                   className="inline-flex items-center gap-2 px-6 py-3.5 rounded-full bg-magenta-500 text-white font-semibold text-sm hover:bg-magenta-600 transition-all shadow-lg shadow-magenta-500/20 cursor-pointer active:scale-[0.96] ml-auto"
@@ -1746,6 +2609,7 @@ export default function RegisterClinic() {
                 </button>
               ) : (
                 <button
+                  key="register-clinic-submit"
                   type="submit"
                   disabled={isSubmitting}
                   className="inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-full bg-magenta-500 text-white font-semibold text-sm hover:bg-magenta-600 disabled:opacity-60 disabled:cursor-not-allowed transition-all shadow-lg shadow-magenta-500/20 active:scale-[0.96] ml-auto cursor-pointer"

@@ -425,3 +425,6 @@ verify_jwt = false
 
 [functions.subscription-reminder-2weeks]
 verify_jwt = false
+
+[functions.email-outbox-worker]
+verify_jwt = false

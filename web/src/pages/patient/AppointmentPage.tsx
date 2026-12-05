@@ -2019,47 +2019,140 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     const userEmail = user.email;
     let cancelled = false;
 
+    const GENDER_OPTION_MAP: Record<string, string> = {
+      male: "Male",
+      female: "Female",
+      "non-binary": "Non-binary",
+      "non binary": "Non-binary",
+      nonbinary: "Non-binary",
+      "prefer not to say": "Prefer not to say",
+    };
+
+    const normalizeText = (value: unknown): string =>
+      typeof value === "string" ? value.trim() : "";
+
+    const normalizeGender = (value: unknown): string => {
+      if (typeof value !== "string") return "";
+      const key = value.trim().toLowerCase().replace(/\s+/g, " ");
+      return GENDER_OPTION_MAP[key] || "";
+    };
+
+    const normalizeBirthdate = (value: unknown): string => {
+      if (typeof value !== "string") return "";
+      const trimmed = value.trim();
+      const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(trimmed);
+      if (!isoMatch) return "";
+      const year = Number(isoMatch[1]);
+      const month = Number(isoMatch[2]);
+      const day = Number(isoMatch[3]);
+      const check = new Date(Date.UTC(year, month - 1, day));
+      if (
+        check.getUTCFullYear() !== year ||
+        check.getUTCMonth() + 1 !== month ||
+        check.getUTCDate() !== day
+      ) {
+        return "";
+      }
+      return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    };
+
     async function loadUserProfile() {
       if (userEmail) {
         setPatientEmail((prev) => prev || userEmail || "");
       }
+
+      let prof: {
+        full_name?: string | null;
+        phone?: string | null;
+        address?: string | null;
+        district?: string | null;
+        gender?: string | null;
+        birthdate?: string | null;
+      } | null = null;
+
       try {
-        const { data: prof } = await supabase
+        const { data, error } = await supabase
           .from("user")
           .select("full_name, phone, address, district, gender, birthdate")
           .eq("user_id", userId)
           .maybeSingle();
 
-        if (cancelled) return;
-        if (prof) {
-          if (prof.full_name) setPatientName((prev) => prev || prof.full_name);
-          if (prof.phone) setPatientContact((prev) => prev || prof.phone);
-          if (prof.address || prof.district) setPatientAddress((prev) => prev || prof.address || prof.district);
-          if (prof.gender) setPatientGender((prev) => prev || prof.gender);
-          if (prof.birthdate) setPatientBirthdate((prev) => prev || prof.birthdate);
+        if (!error && data) {
+          prof = data;
         }
+      } catch {
+        // Isolate DB read failure so auth metadata and local profile can still load
+      }
 
+      if (cancelled) return;
+
+      let meta: Record<string, unknown> = {};
+      try {
+        if (user?.user_metadata && typeof user.user_metadata === "object") {
+          meta = user.user_metadata as Record<string, unknown>;
+        }
+      } catch {
+        // Isolate metadata read failure
+      }
+
+      let localParsed: Record<string, unknown> | null = null;
+      try {
         const localProfile = localStorage.getItem(`derm_profile_${userId}`);
         if (localProfile) {
           const parsed = JSON.parse(localProfile);
-          if (parsed.fullName) setPatientName((prev) => prev || parsed.fullName);
-          if (parsed.contactNumber) setPatientContact((prev) => prev || parsed.contactNumber);
-          if (parsed.address || parsed.district) setPatientAddress((prev) => prev || parsed.address || parsed.district);
-          if (parsed.gender) setPatientGender((prev) => prev || parsed.gender);
-          if (parsed.birthdate) setPatientBirthdate((prev) => prev || parsed.birthdate);
-          if (parsed.emergencyContactName) setEmergencyContactName((prev) => prev || parsed.emergencyContactName);
-          if (parsed.emergencyContactPhone || parsed.emergencyPhone) setEmergencyContactPhone((prev) => prev || parsed.emergencyContactPhone || parsed.emergencyPhone);
-          if (parsed.emergencyRelationship) setEmergencyRelationship((prev) => prev || parsed.emergencyRelationship);
+          if (parsed && typeof parsed === "object") {
+            localParsed = parsed as Record<string, unknown>;
+          }
         }
+      } catch {
+        // Isolate localStorage / JSON parse failure
+      }
 
-        const meta = user?.user_metadata || {};
-        if (meta.full_name) setPatientName((prev) => prev || meta.full_name);
-        if (meta.phone) setPatientContact((prev) => prev || meta.phone);
-        if (meta.address) setPatientAddress((prev) => prev || meta.address);
-        if (meta.emergency_contact_name) setEmergencyContactName((prev) => prev || meta.emergency_contact_name);
-        if (meta.emergency_contact_phone) setEmergencyContactPhone((prev) => prev || meta.emergency_contact_phone);
-        if (meta.emergency_relationship) setEmergencyRelationship((prev) => prev || meta.emergency_relationship);
-      } catch { }
+      // Field-level fallback priority: public."user" -> user.user_metadata -> derm_profile_${userId}
+      const resolvedName =
+        normalizeText(prof?.full_name) ||
+        normalizeText(meta.full_name) ||
+        normalizeText(localParsed?.fullName);
+      const resolvedContact =
+        normalizeText(prof?.phone) ||
+        normalizeText(meta.phone) ||
+        normalizeText(localParsed?.contactNumber);
+      const resolvedAddress =
+        normalizeText(prof?.address) ||
+        normalizeText(prof?.district) ||
+        normalizeText(meta.address) ||
+        normalizeText(meta.district) ||
+        normalizeText(localParsed?.address) ||
+        normalizeText(localParsed?.district);
+      const resolvedGender =
+        normalizeGender(prof?.gender) ||
+        normalizeGender(meta.gender) ||
+        normalizeGender(localParsed?.gender);
+      const resolvedBirthdate =
+        normalizeBirthdate(prof?.birthdate) ||
+        normalizeBirthdate(meta.birthdate) ||
+        normalizeBirthdate(meta.birthday) ||
+        normalizeBirthdate(localParsed?.birthdate) ||
+        normalizeBirthdate(localParsed?.birthday);
+      const resolvedEmergencyName =
+        normalizeText(meta.emergency_contact_name) ||
+        normalizeText(localParsed?.emergencyContactName);
+      const resolvedEmergencyPhone =
+        normalizeText(meta.emergency_contact_phone) ||
+        normalizeText(localParsed?.emergencyContactPhone) ||
+        normalizeText(localParsed?.emergencyPhone);
+      const resolvedEmergencyRelationship =
+        normalizeText(meta.emergency_relationship) ||
+        normalizeText(localParsed?.emergencyRelationship);
+
+      if (resolvedName) setPatientName((prev) => prev || resolvedName);
+      if (resolvedContact) setPatientContact((prev) => prev || resolvedContact);
+      if (resolvedAddress) setPatientAddress((prev) => prev || resolvedAddress);
+      if (resolvedGender) setPatientGender((prev) => prev || resolvedGender);
+      if (resolvedBirthdate) setPatientBirthdate((prev) => prev || resolvedBirthdate);
+      if (resolvedEmergencyName) setEmergencyContactName((prev) => prev || resolvedEmergencyName);
+      if (resolvedEmergencyPhone) setEmergencyContactPhone((prev) => prev || resolvedEmergencyPhone);
+      if (resolvedEmergencyRelationship) setEmergencyRelationship((prev) => prev || resolvedEmergencyRelationship);
     }
 
     loadUserProfile();

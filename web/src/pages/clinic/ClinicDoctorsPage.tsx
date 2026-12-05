@@ -27,6 +27,10 @@ import {
   Search,
   Edit3,
   ArrowLeft,
+  Briefcase,
+  GraduationCap,
+  Award,
+  Building2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useClinicVerification } from "@/hooks/useClinicVerification";
@@ -83,6 +87,11 @@ export type DoctorAccount = {
   dutySchedule?: Record<string, any>;
   maxPatientsPerDay?: number;
   slotIntervalMinutes?: number;
+  yearsOfExperience?: number | null;
+  subspecialty?: string;
+  education?: string;
+  certifications?: string;
+  affiliations?: string;
   createdAt?: string;
 };
 
@@ -273,53 +282,6 @@ function RegisteredDoctorAvatar({ name, photo }: { name: string; photo?: string 
       {initials}
     </div>
   );
-}
-
-/* ── Doctor Shift Retrieval Helper ───────────────────────────────── */
-function getDoctorShiftForDay(
-  doc: { dutyStartTime?: string; dutyEndTime?: string; dutySchedule?: Record<string, any> },
-  day: string
-): { startTime: string; endTime: string } {
-  if (doc.dutySchedule) {
-    let schedule: any = doc.dutySchedule;
-    if (typeof schedule === "string") {
-      try {
-        schedule = JSON.parse(schedule);
-      } catch {
-        schedule = undefined;
-      }
-    }
-    if (schedule) {
-      if (schedule.weeklyShifts) {
-        const shifts = schedule.weeklyShifts[day] || schedule.weeklyShifts[normalizeDayName(day)];
-        if (Array.isArray(shifts) && shifts.length > 0) {
-          return {
-            startTime: shifts[0].startTime || shifts[0].start_time || "08:00",
-            endTime: shifts[shifts.length - 1].endTime || shifts[shifts.length - 1].end_time || "17:00",
-          };
-        }
-      }
-      const direct = schedule[day] || schedule[normalizeDayName(day)];
-      if (direct && typeof direct === "object") {
-        if (Array.isArray(direct) && direct.length > 0) {
-          return {
-            startTime: direct[0].startTime || direct[0].start_time || "08:00",
-            endTime: direct[direct.length - 1].endTime || direct[direct.length - 1].end_time || "17:00",
-          };
-        }
-        if (direct.startTime && direct.endTime) {
-          return {
-            startTime: direct.startTime,
-            endTime: direct.endTime,
-          };
-        }
-      }
-    }
-  }
-  return {
-    startTime: doc.dutyStartTime || "08:00",
-    endTime: doc.dutyEndTime || "17:00",
-  };
 }
 
 /* ── Modern Time Select Component ─────────────────────────────────── */
@@ -701,6 +663,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
   // Notifications
   const [successMsg, setSuccessMsg] = useState("");
   const [auditWarning, setAuditWarning] = useState("");
+  const [registerWarning, setRegisterWarning] = useState("");
 
   /* ── Tab A: Register New Doctor Form State ──────────────────────── */
   const [registerForm, setRegisterForm] = useState({
@@ -711,6 +674,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
     selectedSpecializationIds: [] as string[],
     photoFile: null as File | null,
     photoPreview: "",
+    yearsOfExperience: "",
+    subspecialty: "",
+    education: "",
+    certifications: "",
+    affiliations: "",
   });
   const [registerError, setRegisterError] = useState("");
   const [savingDoctor, setSavingDoctor] = useState(false);
@@ -749,6 +717,24 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
     shiftsCount: number;
     isOffDuty?: boolean;
   } | null>(null);
+  const scheduleFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearScheduleSavedFeedback = useCallback(() => {
+    if (scheduleFeedbackTimerRef.current) {
+      clearTimeout(scheduleFeedbackTimerRef.current);
+      scheduleFeedbackTimerRef.current = null;
+    }
+    setScheduleSavedFeedback(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scheduleFeedbackTimerRef.current) {
+        clearTimeout(scheduleFeedbackTimerRef.current);
+        scheduleFeedbackTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Cross-clinic schedule collision detection state
   const [otherClinicShiftResult, setOtherClinicShiftResult] = useState<{ doctorId: string; clinicId: string; rows: any[] } | null>(null);
@@ -780,24 +766,20 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
   const [showInstructionsModal, setShowInstructionsModal] = useState(false);
   const [selectedDoctorForDetails, setSelectedDoctorForDetails] = useState<DoctorAccount | null>(null);
 
-  const detailDutyDays = useMemo(() => {
-    if (!selectedDoctorForDetails) return [];
-    let days: string[] = [];
-    if (Array.isArray(selectedDoctorForDetails.dutyDays) && selectedDoctorForDetails.dutyDays.length > 0) {
-      days = selectedDoctorForDetails.dutyDays;
-    } else if (selectedDoctorForDetails.dutySchedule) {
-      const s = selectedDoctorForDetails.dutySchedule;
-      if (s.weeklyShifts && typeof s.weeklyShifts === "object") {
-        days = Object.keys(s.weeklyShifts).filter((k) => Array.isArray(s.weeklyShifts[k]) && s.weeklyShifts[k].length > 0);
-      } else if (typeof s === "object") {
-        days = Object.keys(s).filter((k) => ALL_DAYS_OF_WEEK.includes(k as any) || ALL_DAYS_OF_WEEK.includes(normalizeDayName(k) as any));
-      }
-    }
-    return days
-      .map(normalizeDayName)
-      .filter((d): d is typeof ALL_DAYS_OF_WEEK[number] => ALL_DAYS_OF_WEEK.includes(d as any))
-      .sort((a, b) => ALL_DAYS_OF_WEEK.indexOf(a) - ALL_DAYS_OF_WEEK.indexOf(b));
+  const detailAssignedSchedule = useMemo(() => {
+    if (!selectedDoctorForDetails) return null;
+    return parseAssignedDutySchedule({
+      duty_schedule: selectedDoctorForDetails.dutySchedule,
+      duty_days: selectedDoctorForDetails.dutyDays,
+    });
   }, [selectedDoctorForDetails]);
+
+  const detailDutyDays = useMemo(() => {
+    if (!detailAssignedSchedule) return [];
+    return ALL_DAYS_OF_WEEK.filter(
+      (day) => (detailAssignedSchedule.weeklyShifts[day] || []).length > 0
+    );
+  }, [detailAssignedSchedule]);
   const [statusConfirmDoctor, setStatusConfirmDoctor] = useState<DoctorAccount | null>(null);
   const [togglingStatus, setTogglingStatus] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -814,6 +796,24 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
     photoFile: null as File | null,
     photoPreview: "",
     removePhoto: false,
+    yearsOfExperience: "",
+    subspecialty: "",
+    education: "",
+    certifications: "",
+    affiliations: "",
+  });
+  const initialEditCredentialsRef = useRef<{
+    yearsOfExperience: number | null;
+    subspecialty: string;
+    education: string;
+    certifications: string;
+    affiliations: string;
+  }>({
+    yearsOfExperience: null,
+    subspecialty: "",
+    education: "",
+    certifications: "",
+    affiliations: "",
   });
   const [editError, setEditError] = useState("");
   const [savingEditDoctor, setSavingEditDoctor] = useState(false);
@@ -905,7 +905,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
   const handleSelectDoctor = (id: string) => {
     setSelectedDoctorId(id);
-    setScheduleSavedFeedback(null);
+    clearScheduleSavedFeedback();
     setScheduleError("");
     try {
       localStorage.setItem("dermai_selected_doctor_id", id);
@@ -943,8 +943,13 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       doctorSlotInterval: parsed?.slotIntervalMinutes ?? null,
     });
     setScheduleError("");
-    setScheduleSavedFeedback(null);
   }, [selectedDoctor?.id, selectedDoctorScheduleFingerprint, clinicId]);
+
+  // Clear saved feedback only when switching to a different doctor or clinic,
+  // not when the current doctor's schedule fingerprint updates right after saving.
+  useEffect(() => {
+    clearScheduleSavedFeedback();
+  }, [selectedDoctor?.id, clinicId, clearScheduleSavedFeedback]);
 
   // Keep Doctor Details modal synchronized when allDoctors updates via Realtime
   useEffect(() => {
@@ -1518,6 +1523,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
           duty_start_time,
           duty_end_time,
           duty_schedule,
+          years_of_experience,
+          subspecialty,
+          education,
+          certifications,
+          affiliations,
           status,
           created_at,
           doctor_specializations (
@@ -1587,7 +1597,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
           let parsedDutySchedule: Record<string, any> | undefined = undefined;
           let parsedMaxPatients = 20;
-          let parsedSlotInterval = 20;
+          let parsedSlotInterval: number | undefined = undefined;
 
           if (doc.duty_schedule && typeof doc.duty_schedule === "object" && !Array.isArray(doc.duty_schedule)) {
             parsedDutySchedule = doc.duty_schedule;
@@ -1634,6 +1644,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
             specialization: docSpecs.map((s) => s.name).join(", "),
             specializations: docSpecs,
             clinicName: clinicDisplayName,
+            yearsOfExperience: doc.years_of_experience ?? null,
+            subspecialty: doc.subspecialty || "",
+            education: doc.education || "",
+            certifications: doc.certifications || "",
+            affiliations: doc.affiliations || "",
             status: doc.status === "Inactive" ? "Inactive" : "Active",
             createdAt: doc.created_at || undefined,
           };
@@ -1705,6 +1720,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       selectedSpecializationIds: [],
       photoFile: null,
       photoPreview: "",
+      yearsOfExperience: "",
+      subspecialty: "",
+      education: "",
+      certifications: "",
+      affiliations: "",
     });
     if (photoFileInputRef.current) photoFileInputRef.current.value = "";
     setRegisterError("");
@@ -1712,7 +1732,14 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
   const handleInitiateAddDoctor = () => {
     setRegisterError("");
-    const { name, email, contactNumber, prcLicense, selectedSpecializationIds } = registerForm;
+    const {
+      name,
+      email,
+      contactNumber,
+      prcLicense,
+      selectedSpecializationIds,
+      yearsOfExperience,
+    } = registerForm;
 
     if (!name.trim()) {
       setRegisterError("Doctor name is required.");
@@ -1743,6 +1770,19 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       return;
     }
 
+    const rawYears = yearsOfExperience.trim();
+    if (rawYears !== "") {
+      if (!/^\d+$/.test(rawYears)) {
+        setRegisterError("Years of experience must be a whole number between 0 and 75.");
+        return;
+      }
+      const parsedYears = Number(rawYears);
+      if (parsedYears < 0 || parsedYears > 75) {
+        setRegisterError("Years of experience must be between 0 and 75.");
+        return;
+      }
+    }
+
     setShowRegisterConfirmModal(true);
   };
 
@@ -1769,6 +1809,21 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       const doctorContact = registerForm.contactNumber.trim();
       const doctorLicense = registerForm.prcLicense.trim();
 
+      const rawYearsStr = registerForm.yearsOfExperience.trim();
+      const parsedYearsOfExperience =
+        rawYearsStr !== "" && /^\d+$/.test(rawYearsStr) ? Number(rawYearsStr) : null;
+      const normalizedSubspecialty = registerForm.subspecialty.trim();
+      const normalizedEducation = registerForm.education.trim();
+      const normalizedCertifications = registerForm.certifications.trim();
+      const normalizedAffiliations = registerForm.affiliations.trim();
+
+      const hasOptionalCredentials =
+        parsedYearsOfExperience !== null ||
+        Boolean(normalizedSubspecialty) ||
+        Boolean(normalizedEducation) ||
+        Boolean(normalizedCertifications) ||
+        Boolean(normalizedAffiliations);
+
       const assignedSpecs = specializations.filter((s) =>
         registerForm.selectedSpecializationIds.includes(s.id)
       );
@@ -1785,6 +1840,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       // Supabase RPC invitation with direct table insertion fallback
       let inviteSuccess = false;
       let rpcFailureReason = "";
+      let postRpcUpdateFailed = false;
 
       try {
         const { data: inviteData, error: inviteError } = await supabase.rpc(
@@ -1848,6 +1904,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
             prc_license: doctorLicense,
             contact_number: doctorContact,
             photo_url: uploadedPhotoUrl || null,
+            years_of_experience: parsedYearsOfExperience,
+            subspecialty: normalizedSubspecialty || null,
+            education: normalizedEducation || null,
+            certifications: normalizedCertifications || null,
+            affiliations: normalizedAffiliations || null,
             status: "Active",
             user_id: existingUserId,
             duty_days: [],
@@ -1870,11 +1931,27 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
         createdDoctorId = newDoc.doctor_id;
       } else {
-        // If RPC succeeded, update phone and photo without touching schedule fields
+        // If RPC succeeded, update phone, photo, and only non-empty optional credentials
+        // (never send blank strings or NULL so existing values are never overwritten)
         const updatePayload: Record<string, unknown> = {
           contact_number: doctorContact,
           photo_url: uploadedPhotoUrl || null,
         };
+        if (parsedYearsOfExperience !== null) {
+          updatePayload.years_of_experience = parsedYearsOfExperience;
+        }
+        if (normalizedSubspecialty) {
+          updatePayload.subspecialty = normalizedSubspecialty;
+        }
+        if (normalizedEducation) {
+          updatePayload.education = normalizedEducation;
+        }
+        if (normalizedCertifications) {
+          updatePayload.certifications = normalizedCertifications;
+        }
+        if (normalizedAffiliations) {
+          updatePayload.affiliations = normalizedAffiliations;
+        }
 
         const updateRes = await supabase
           .from("clinic_doctor")
@@ -1883,6 +1960,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
           .eq("clinic_id", clinicId);
 
         if (updateRes.error) {
+          postRpcUpdateFailed = true;
           console.warn("[ClinicDoctorsPage] Doctor profile update warning:", updateRes.error.message);
         }
       }
@@ -1910,6 +1988,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
         console.warn("[ClinicDoctorsPage] Exception associating specializations:", specErr);
       }
 
+      const optionalCredentialsSaved = !postRpcUpdateFailed;
       const finalizedDoctor: DoctorAccount = {
         id: createdDoctorId as string,
         name: doctorName,
@@ -1920,6 +1999,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
         specialization: assignedSpecs.map((s) => s.name).join(", "),
         specializations: assignedSpecs,
         clinicName: clinicDisplayName,
+        yearsOfExperience: optionalCredentialsSaved ? parsedYearsOfExperience : null,
+        subspecialty: optionalCredentialsSaved ? normalizedSubspecialty : "",
+        education: optionalCredentialsSaved ? normalizedEducation : "",
+        certifications: optionalCredentialsSaved ? normalizedCertifications : "",
+        affiliations: optionalCredentialsSaved ? normalizedAffiliations : "",
         status: "Active",
         dutyDays: [],
         dutyStartTime: "",
@@ -1935,8 +2019,21 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
       resetRegisterForm();
       setShowRegisterDoctorModal(false);
-      setSuccessMsg(`Dr. ${finalizedDoctor.name} was successfully registered and added to roster.`);
-      setTimeout(() => setSuccessMsg(""), 4500);
+      if (postRpcUpdateFailed && hasOptionalCredentials) {
+        setSuccessMsg("");
+        setRegisterWarning(
+          `Dr. ${finalizedDoctor.name} was registered and added to your roster, but some optional professional background details could not be saved. The doctor can complete or update them later in Doctor Settings.`
+        );
+      } else if (postRpcUpdateFailed) {
+        setSuccessMsg("");
+        setRegisterWarning(
+          `Dr. ${finalizedDoctor.name} was registered and added to your roster, but contact or photo details could not be updated right away. You can edit their profile from the roster.`
+        );
+      } else {
+        setRegisterWarning("");
+        setSuccessMsg(`Dr. ${finalizedDoctor.name} was successfully registered and added to roster.`);
+        setTimeout(() => setSuccessMsg(""), 4500);
+      }
 
       const cleanDocName = finalizedDoctor.name.replace(/^Dr\.\s*/i, "").trim();
       const docDisplayName = `Dr. ${cleanDocName}`;
@@ -2170,7 +2267,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       });
     }
     setScheduleError("");
-    setScheduleSavedFeedback(null);
+    clearScheduleSavedFeedback();
   };
 
   const handleSaveSchedule = async () => {
@@ -2228,7 +2325,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
     setSavingSchedule(true);
     setScheduleError("");
-    setScheduleSavedFeedback(null);
+    clearScheduleSavedFeedback();
 
     try {
       if (!isScheduleEmpty) {
@@ -2296,13 +2393,19 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
 
       const totalConfiguredShifts = Object.values(normalizedWeeklyShifts).flat().length;
 
+      if (scheduleFeedbackTimerRef.current) {
+        clearTimeout(scheduleFeedbackTimerRef.current);
+      }
       setScheduleSavedFeedback({
         doctorName: updatedDoctor.name,
         daysCount: updatedDoctor.dutyDays.length,
         shiftsCount: totalConfiguredShifts,
         isOffDuty: isScheduleEmpty,
       });
-      setTimeout(() => setScheduleSavedFeedback(null), 5000);
+      scheduleFeedbackTimerRef.current = setTimeout(() => {
+        setScheduleSavedFeedback(null);
+        scheduleFeedbackTimerRef.current = null;
+      }, 5000);
 
       if (isScheduleEmpty) {
         setSuccessMsg("Doctor's schedule saved. Doctor is now off duty.");
@@ -2324,6 +2427,22 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
     setEditError("");
 
     const resolvedPhoto = resolveAvatarUrl(doc.photo) || "";
+    const initialYears =
+      doc.yearsOfExperience !== null && doc.yearsOfExperience !== undefined
+        ? doc.yearsOfExperience
+        : null;
+    const initialSubspecialty = (doc.subspecialty || "").trim();
+    const initialEducation = (doc.education || "").trim();
+    const initialCertifications = (doc.certifications || "").trim();
+    const initialAffiliations = (doc.affiliations || "").trim();
+
+    initialEditCredentialsRef.current = {
+      yearsOfExperience: initialYears,
+      subspecialty: initialSubspecialty,
+      education: initialEducation,
+      certifications: initialCertifications,
+      affiliations: initialAffiliations,
+    };
 
     setEditForm({
       name: doc.name || "",
@@ -2337,6 +2456,11 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       photoFile: null,
       photoPreview: resolvedPhoto,
       removePhoto: false,
+      yearsOfExperience: initialYears !== null ? String(initialYears) : "",
+      subspecialty: initialSubspecialty,
+      education: initialEducation,
+      certifications: initialCertifications,
+      affiliations: initialAffiliations,
     });
   };
 
@@ -2397,6 +2521,26 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
       return;
     }
 
+    const rawEditYears = editForm.yearsOfExperience.trim();
+    let parsedEditYears: number | null = null;
+    if (rawEditYears !== "") {
+      if (!/^\d+$/.test(rawEditYears)) {
+        setEditError("Years of experience must be a whole number between 0 and 75.");
+        return;
+      }
+      const numYears = Number(rawEditYears);
+      if (numYears < 0 || numYears > 75) {
+        setEditError("Years of experience must be between 0 and 75.");
+        return;
+      }
+      parsedEditYears = numYears;
+    }
+
+    const normalizedEditSubspecialty = editForm.subspecialty.trim();
+    const normalizedEditEducation = editForm.education.trim();
+    const normalizedEditCertifications = editForm.certifications.trim();
+    const normalizedEditAffiliations = editForm.affiliations.trim();
+
     setSavingEditDoctor(true);
     setEditError("");
 
@@ -2409,16 +2553,40 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
         finalPhotoUrl = await uploadDoctorPhoto(editForm.photoFile);
       }
 
-      // 1. Update clinic_doctor table
+      // 1. Update clinic_doctor table (only include credential columns that actually changed)
+      const initCreds = initialEditCredentialsRef.current;
+      const updatePayload: Record<string, unknown> = {
+        doctor_name: doctorName,
+        email: doctorEmail,
+        contact_number: doctorContact,
+        prc_license: doctorLicense,
+        photo_url: finalPhotoUrl || null,
+      };
+      const yearsChanged = parsedEditYears !== initCreds.yearsOfExperience;
+      const subspecialtyChanged = normalizedEditSubspecialty !== initCreds.subspecialty;
+      const educationChanged = normalizedEditEducation !== initCreds.education;
+      const certificationsChanged = normalizedEditCertifications !== initCreds.certifications;
+      const affiliationsChanged = normalizedEditAffiliations !== initCreds.affiliations;
+
+      if (yearsChanged) {
+        updatePayload.years_of_experience = parsedEditYears;
+      }
+      if (subspecialtyChanged) {
+        updatePayload.subspecialty = normalizedEditSubspecialty || null;
+      }
+      if (educationChanged) {
+        updatePayload.education = normalizedEditEducation || null;
+      }
+      if (certificationsChanged) {
+        updatePayload.certifications = normalizedEditCertifications || null;
+      }
+      if (affiliationsChanged) {
+        updatePayload.affiliations = normalizedEditAffiliations || null;
+      }
+
       const { error: updateDocError } = await supabase
         .from("clinic_doctor")
-        .update({
-          doctor_name: doctorName,
-          email: doctorEmail,
-          contact_number: doctorContact,
-          prc_license: doctorLicense,
-          photo_url: finalPhotoUrl || null,
-        })
+        .update(updatePayload)
         .eq("doctor_id", editingDoctor.id)
         .eq("clinic_id", clinicId);
 
@@ -2478,6 +2646,21 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
         photo: finalPhotoUrl,
         specialization: assignedSpecs.map((s) => s.name).join(", "),
         specializations: assignedSpecs,
+        yearsOfExperience: yearsChanged
+          ? parsedEditYears
+          : editingDoctor.yearsOfExperience ?? null,
+        subspecialty: subspecialtyChanged
+          ? normalizedEditSubspecialty
+          : editingDoctor.subspecialty || "",
+        education: educationChanged
+          ? normalizedEditEducation
+          : editingDoctor.education || "",
+        certifications: certificationsChanged
+          ? normalizedEditCertifications
+          : editingDoctor.certifications || "",
+        affiliations: affiliationsChanged
+          ? normalizedEditAffiliations
+          : editingDoctor.affiliations || "",
       };
 
       setAllDoctors((prev) =>
@@ -2820,6 +3003,32 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
           >
             <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
             <span>{auditWarning}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ── Registration Partial-Save Warning Notification ─────────── */}
+      <AnimatePresence>
+        {registerWarning && (
+          <motion.div
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            role="alert"
+            className="flex items-start justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+              <span>{registerWarning}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRegisterWarning("")}
+              aria-label="Dismiss warning"
+              className="text-amber-600 hover:text-amber-800 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </motion.div>
         )}
       </AnimatePresence>
@@ -4242,6 +4451,139 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                         disabled={savingEditDoctor}
                       />
                     </div>
+
+                    {/* Optional Professional Background & Credentials Section */}
+                    <div className="sm:col-span-2 pt-4 mt-1 border-t border-gray-100 space-y-3.5">
+                      <div>
+                        <h4 className="text-xs font-bold text-gray-800">
+                          Professional Background &amp; Credentials{" "}
+                          <span className="text-gray-400 font-normal">(Optional)</span>
+                        </h4>
+                        <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
+                          These details are optional. The doctor can also view or update their professional information in Doctor Settings.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5 h-4">
+                            <label className="text-xs font-bold text-gray-700">
+                              Years of Experience
+                            </label>
+                            <span className="text-[10px] text-gray-400 font-normal">0–75</span>
+                          </div>
+                          <div className="relative">
+                            <Briefcase className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-3 pointer-events-none" />
+                            <input
+                              type="number"
+                              min={0}
+                              max={75}
+                              step={1}
+                              value={editForm.yearsOfExperience}
+                              onChange={(e) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  yearsOfExperience: e.target.value,
+                                }))
+                              }
+                              placeholder="e.g. 10"
+                              disabled={savingEditDoctor}
+                              className="w-full h-10 pl-8 pr-3.5 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-magenta-500 focus:border-[#c0166a] transition-all bg-white shadow-2xs disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5 h-4">
+                            <label className="text-xs font-bold text-gray-700">
+                              Subspecialty
+                            </label>
+                          </div>
+                          <div className="relative">
+                            <Stethoscope className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-3 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={editForm.subspecialty}
+                              onChange={(e) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  subspecialty: e.target.value,
+                                }))
+                              }
+                              placeholder="e.g. Pediatric Dermatology, Mohs Surgery"
+                              disabled={savingEditDoctor}
+                              className="w-full h-10 pl-8 pr-3.5 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-magenta-500 focus:border-[#c0166a] transition-all bg-white shadow-2xs disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                          Education &amp; Training
+                        </label>
+                        <div className="relative">
+                          <GraduationCap className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={editForm.education}
+                            onChange={(e) =>
+                              setEditForm((p) => ({
+                                ...p,
+                                education: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Doctor of Medicine - UST Faculty of Medicine & Surgery; Dermatology Residency - PGH"
+                            disabled={savingEditDoctor}
+                            className="w-full pl-8 pr-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-magenta-500 focus:border-[#c0166a] transition-all bg-white shadow-2xs resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                          Board &amp; Professional Certifications
+                        </label>
+                        <div className="relative">
+                          <Award className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={editForm.certifications}
+                            onChange={(e) =>
+                              setEditForm((p) => ({
+                                ...p,
+                                certifications: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Philippine Board of Dermatology Diplomate (DPBD); Fellow - Philippine Dermatological Society (FPDS)"
+                            disabled={savingEditDoctor}
+                            className="w-full pl-8 pr-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-magenta-500 focus:border-[#c0166a] transition-all bg-white shadow-2xs resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                          Professional Affiliations &amp; Societies
+                        </label>
+                        <div className="relative">
+                          <Building2 className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={editForm.affiliations}
+                            onChange={(e) =>
+                              setEditForm((p) => ({
+                                ...p,
+                                affiliations: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Philippine Dermatological Society (PDS); Philippine Medical Association (PMA)"
+                            disabled={savingEditDoctor}
+                            className="w-full pl-8 pr-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-magenta-500 focus:border-[#c0166a] transition-all bg-white shadow-2xs resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Error Banner */}
@@ -4465,6 +4807,137 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                         disabled={loadingSpecializations || savingDoctor}
                       />
                     </div>
+
+                    {/* Optional Professional Background & Credentials Section */}
+                    <div className="pt-4 mt-2 border-t border-gray-100 space-y-3.5">
+                      <div>
+                        <h4 className="text-xs font-bold text-gray-800">
+                          Professional Background &amp; Credentials{" "}
+                          <span className="text-gray-400 font-normal">(Optional)</span>
+                        </h4>
+                        <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
+                          These details are optional. The doctor can complete or update their professional information later in Doctor Settings.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-xs font-semibold text-gray-700">
+                              Years of Experience
+                            </label>
+                            <span className="text-[10px] text-gray-400 font-normal">0–75</span>
+                          </div>
+                          <div className="relative">
+                            <Briefcase className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                            <input
+                              type="number"
+                              min={0}
+                              max={75}
+                              step={1}
+                              value={registerForm.yearsOfExperience}
+                              onChange={(e) =>
+                                setRegisterForm((p) => ({
+                                  ...p,
+                                  yearsOfExperience: e.target.value,
+                                }))
+                              }
+                              placeholder="e.g. 10"
+                              disabled={savingDoctor}
+                              className="w-full h-9 pl-8 pr-3 rounded-lg border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#801336] transition-all bg-white disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">
+                            Subspecialty
+                          </label>
+                          <div className="relative">
+                            <Stethoscope className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={registerForm.subspecialty}
+                              onChange={(e) =>
+                                setRegisterForm((p) => ({
+                                  ...p,
+                                  subspecialty: e.target.value,
+                                }))
+                              }
+                              placeholder="e.g. Pediatric Dermatology, Mohs Surgery"
+                              disabled={savingDoctor}
+                              className="w-full h-9 pl-8 pr-3 rounded-lg border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#801336] transition-all bg-white disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                          Education &amp; Training
+                        </label>
+                        <div className="relative">
+                          <GraduationCap className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={registerForm.education}
+                            onChange={(e) =>
+                              setRegisterForm((p) => ({
+                                ...p,
+                                education: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Doctor of Medicine - UST Faculty of Medicine & Surgery; Dermatology Residency - PGH"
+                            disabled={savingDoctor}
+                            className="w-full pl-8 pr-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#801336] transition-all bg-white resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                          Board &amp; Professional Certifications
+                        </label>
+                        <div className="relative">
+                          <Award className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={registerForm.certifications}
+                            onChange={(e) =>
+                              setRegisterForm((p) => ({
+                                ...p,
+                                certifications: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Philippine Board of Dermatology Diplomate (DPBD); Fellow - Philippine Dermatological Society (FPDS)"
+                            disabled={savingDoctor}
+                            className="w-full pl-8 pr-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#801336] transition-all bg-white resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                          Professional Affiliations &amp; Societies
+                        </label>
+                        <div className="relative">
+                          <Building2 className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <textarea
+                            rows={2}
+                            value={registerForm.affiliations}
+                            onChange={(e) =>
+                              setRegisterForm((p) => ({
+                                ...p,
+                                affiliations: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. Philippine Dermatological Society (PDS); Philippine Medical Association (PMA)"
+                            disabled={savingDoctor}
+                            className="w-full pl-8 pr-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#801336] transition-all bg-white resize-none disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
                   {registerError && (
@@ -4574,6 +5047,59 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                       <p className="font-semibold text-gray-900 mt-0.5 truncate">{clinicDisplayName}</p>
                     </div>
                   </div>
+
+                  {(() => {
+                    const optionalSummaryItems = [
+                      registerForm.yearsOfExperience.trim()
+                        ? {
+                            label: "Years of Experience",
+                            value: `${registerForm.yearsOfExperience.trim()} ${
+                              Number(registerForm.yearsOfExperience.trim()) === 1 ? "year" : "years"
+                            }`,
+                          }
+                        : null,
+                      registerForm.subspecialty.trim()
+                        ? { label: "Subspecialty", value: registerForm.subspecialty.trim() }
+                        : null,
+                      registerForm.education.trim()
+                        ? { label: "Education & Training", value: registerForm.education.trim() }
+                        : null,
+                      registerForm.certifications.trim()
+                        ? {
+                            label: "Board & Professional Certifications",
+                            value: registerForm.certifications.trim(),
+                          }
+                        : null,
+                      registerForm.affiliations.trim()
+                        ? {
+                            label: "Professional Affiliations & Societies",
+                            value: registerForm.affiliations.trim(),
+                          }
+                        : null,
+                    ].filter((item): item is { label: string; value: string } => Boolean(item));
+
+                    if (optionalSummaryItems.length === 0) return null;
+
+                    return (
+                      <div className="p-3 rounded-xl bg-gray-50/80 border border-gray-100 space-y-2">
+                        <span className="text-[9px] font-bold text-gray-400 uppercase tracking-wider block">
+                          Professional Background &amp; Credentials
+                        </span>
+                        <div className="space-y-1.5">
+                          {optionalSummaryItems.map((item) => (
+                            <div key={item.label}>
+                              <span className="text-[10px] font-semibold text-gray-500 block">
+                                {item.label}
+                              </span>
+                              <p className="text-xs text-gray-900 font-medium whitespace-pre-line break-words">
+                                {item.value}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="px-6 py-3 bg-gray-50/80 border-t border-gray-100 flex items-center justify-end gap-2.5 shrink-0">
@@ -4660,25 +5186,17 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                     <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
                       Duty Hours &amp; Days
                     </span>
-                    {detailDutyDays.length === 0 ? (
+                    {!detailAssignedSchedule || detailDutyDays.length === 0 ? (
                       <div className="py-1">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-600 border border-gray-200">
-                          Off Duty
-                        </span>
-                        <p className="text-[11px] text-gray-500 mt-1">
-                          No scheduled consultation hours
+                        <p className="text-xs font-medium text-gray-500">
+                          No duty schedule configured yet.
                         </p>
                       </div>
                     ) : (
                       <div className="space-y-1 mt-1">
                         {detailDutyDays.map((d) => {
-                          const parsedDetailSched = parseAssignedDutySchedule({
-                            duty_schedule: selectedDoctorForDetails.dutySchedule,
-                            duty_days: selectedDoctorForDetails.dutyDays,
-                          });
-                          const dayShifts = parsedDetailSched?.weeklyShifts[d] || [];
-                          const fallbackShift = getDoctorShiftForDay(selectedDoctorForDetails, d);
-                          const displayShifts = dayShifts.length > 0 ? dayShifts : [fallbackShift];
+                          const dayShifts = detailAssignedSchedule.weeklyShifts[d] || [];
+                          if (dayShifts.length === 0) return null;
                           return (
                             <div
                               key={d}
@@ -4686,7 +5204,7 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                             >
                               <span className="font-semibold text-gray-800">{d}</span>
                               <div className="flex flex-col items-end">
-                                {displayShifts.map((s, idx) => (
+                                {dayShifts.map((s, idx) => (
                                   <span key={idx} className="font-bold text-magenta-700">
                                     {formatTime12h(s.startTime)} – {formatTime12h(s.endTime)}
                                   </span>
@@ -4699,23 +5217,31 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                     )}
                   </div>
 
-                  <div className="p-3 rounded-xl bg-pink-50/50 border border-pink-100 text-xs space-y-1">
-                    <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
-                      Consultation Slots
-                    </span>
-                    <div className="flex items-center justify-between text-xs py-0.5">
-                      <span className="text-gray-600">Slot Duration:</span>
-                      <span className="font-bold text-magenta-700">
-                        {selectedDoctorForDetails.slotIntervalMinutes || clinicDefaultInterval} mins
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs py-0.5">
-                      <span className="text-gray-600">Capacity Rule:</span>
-                      <span className="font-bold text-emerald-700">
-                        Dynamic (Based on available time slots)
-                      </span>
-                    </div>
-                  </div>
+                  {detailAssignedSchedule && detailDutyDays.length > 0 && (() => {
+                    const effectiveDetailInterval =
+                      detailAssignedSchedule.slotIntervalMinutes ??
+                      selectedDoctorForDetails.slotIntervalMinutes ??
+                      clinicDefaultInterval;
+                    return (
+                      <div className="p-3 rounded-xl bg-pink-50/50 border border-pink-100 text-xs space-y-1">
+                        <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
+                          Consultation Slots
+                        </span>
+                        <div className="flex items-center justify-between text-xs py-0.5">
+                          <span className="text-gray-600">Slot Duration:</span>
+                          <span className="font-bold text-magenta-700">
+                            {effectiveDetailInterval ? `${effectiveDetailInterval} mins` : "Not configured"}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-xs py-0.5">
+                          <span className="text-gray-600">Capacity Rule:</span>
+                          <span className="font-bold text-emerald-700">
+                            Dynamic (Based on available time slots)
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div className="space-y-2 text-xs">
                     <div>
@@ -4764,6 +5290,71 @@ function ClinicDoctorsContent({ clinicId, verifiedClinicName }: { clinicId: stri
                         )}
                       </div>
                     </div>
+                  </div>
+
+                  {/* Professional Background & Credentials */}
+                  <div className="p-3 rounded-xl bg-gray-50 border border-gray-100 text-xs space-y-2">
+                    <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
+                      Professional Background &amp; Credentials
+                    </span>
+                    {(() => {
+                      const credentialItems = [
+                        selectedDoctorForDetails.yearsOfExperience !== null &&
+                        selectedDoctorForDetails.yearsOfExperience !== undefined
+                          ? {
+                              label: "Years of Experience",
+                              value: `${selectedDoctorForDetails.yearsOfExperience} ${
+                                selectedDoctorForDetails.yearsOfExperience === 1 ? "year" : "years"
+                              }`,
+                            }
+                          : null,
+                        selectedDoctorForDetails.subspecialty?.trim()
+                          ? {
+                              label: "Subspecialty",
+                              value: selectedDoctorForDetails.subspecialty.trim(),
+                            }
+                          : null,
+                        selectedDoctorForDetails.education?.trim()
+                          ? {
+                              label: "Education & Training",
+                              value: selectedDoctorForDetails.education.trim(),
+                            }
+                          : null,
+                        selectedDoctorForDetails.certifications?.trim()
+                          ? {
+                              label: "Board & Professional Certifications",
+                              value: selectedDoctorForDetails.certifications.trim(),
+                            }
+                          : null,
+                        selectedDoctorForDetails.affiliations?.trim()
+                          ? {
+                              label: "Professional Affiliations & Societies",
+                              value: selectedDoctorForDetails.affiliations.trim(),
+                            }
+                          : null,
+                      ].filter((item): item is { label: string; value: string } => Boolean(item));
+
+                      if (credentialItems.length === 0) {
+                        return (
+                          <p className="text-xs text-gray-400 italic">Not provided yet.</p>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-2">
+                          {credentialItems.map((item) => (
+                            <div key={item.label}>
+                              <p className="text-[10px] font-semibold text-gray-500">
+                                {item.label}
+                              </p>
+                              <p className="text-xs font-medium text-gray-800 mt-0.5 whitespace-pre-line break-words">
+                                {item.value}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 

@@ -526,7 +526,7 @@ export default function AdminAuditLogsPage() {
           if (!performerName && newRecord.user_id) {
             try {
               const { data: u } = await supabase
-                .from("users")
+                .from("user")
                 .select("full_name, email, role")
                 .eq("user_id", newRecord.user_id)
                 .maybeSingle();

@@ -187,53 +187,71 @@ export default function PatientPersonalInformation() {
     setMessage(null);
 
     try {
-      if (session?.user) {
-        let finalAvatarUrl: string | null = profile.profilePicture || null;
+      if (!session?.user) {
+        setMessage({
+          type: "error",
+          text: "Your session has expired. Please sign in again before saving your personal information.",
+        });
+        return;
+      }
 
-        // 1. If user uploaded a new image file, upload to Supabase Storage "avatars" bucket
-        if (selectedFile) {
-          try {
-            const ext = selectedFile.name.split(".").pop() || "png";
-            const filePath = `${session.user.id}/${Date.now()}.${ext}`;
-            const { error: uploadError } = await supabase.storage
+      let finalAvatarUrl: string | null = profile.profilePicture || null;
+
+      // 1. If user uploaded a new image file, upload to Supabase Storage "avatars" bucket
+      if (selectedFile) {
+        try {
+          const ext = selectedFile.name.split(".").pop() || "png";
+          const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+          const { error: uploadError } = await supabase.storage
+            .from("avatars")
+            .upload(filePath, selectedFile, { upsert: true });
+
+          if (!uploadError) {
+            const { data: publicData } = supabase.storage
               .from("avatars")
-              .upload(filePath, selectedFile, { upsert: true });
-
-            if (!uploadError) {
-              const { data: publicData } = supabase.storage
-                .from("avatars")
-                .getPublicUrl(filePath);
-              if (publicData?.publicUrl) {
-                finalAvatarUrl = publicData.publicUrl;
-                setProfile((prev) => ({ ...prev, profilePicture: finalAvatarUrl || undefined }));
-              }
-            } else {
-              console.warn("Avatar storage upload failed:", uploadError.message);
+              .getPublicUrl(filePath);
+            if (publicData?.publicUrl) {
+              finalAvatarUrl = publicData.publicUrl;
             }
-          } catch (uploadErr) {
-            console.warn("Avatar upload error:", uploadErr);
+          } else {
+            console.warn("Avatar storage upload failed:", uploadError.message);
           }
+        } catch (uploadErr) {
+          console.warn("Avatar upload error:", uploadErr);
         }
+      }
 
-        // 2. Update user in Supabase public.user
-        const { error: dbError } = await supabase
-          .from("user")
-          .update({
-            full_name: profile.fullName.trim(),
-            phone: profile.contactNumber.trim() || null,
-            gender: profile.gender || null,
-            birthdate: profile.birthdate || null,
-            district: profile.district || null,
-            address: profile.address.trim() || null,
-            avatar_url: finalAvatarUrl,
-          })
-          .eq("user_id", session.user.id);
+      // 2. Update user in Supabase public.user
+      const { data: updatedUser, error: dbError } = await supabase
+        .from("user")
+        .update({
+          full_name: profile.fullName.trim(),
+          phone: profile.contactNumber.trim() || null,
+          gender: profile.gender || null,
+          birthdate: profile.birthdate || null,
+          district: profile.district || null,
+          address: profile.address.trim() || null,
+          avatar_url: finalAvatarUrl,
+        })
+        .eq("user_id", session.user.id)
+        .select("user_id")
+        .maybeSingle();
 
-        if (dbError) {
-          console.warn("Could not update public.user:", dbError);
-        }
+      if (dbError || !updatedUser) {
+        console.error("Could not update public.user:", dbError || "No matching profile row updated.");
+        setMessage({
+          type: "error",
+          text: "We couldn't save your personal information to your account. Please refresh the page and try again.",
+        });
+        return;
+      }
 
-        // 3. Persist extended profile details locally for this user
+      if (finalAvatarUrl && finalAvatarUrl !== profile.profilePicture) {
+        setProfile((prev) => ({ ...prev, profilePicture: finalAvatarUrl || undefined }));
+      }
+
+      // 3. Persist extended profile details locally for this user
+      try {
         localStorage.setItem(
           `derm_profile_${session.user.id}`,
           JSON.stringify({
@@ -247,58 +265,61 @@ export default function PatientPersonalInformation() {
             profile_completed: true,
           })
         );
-        try {
-          localStorage.setItem(
-            "dermai_patient_profile",
-            JSON.stringify({
-              fullName: profile.fullName.trim(),
-              profilePicture: finalAvatarUrl,
-              location: profile.district || profile.address.trim(),
-              userId: session.user.id,
-            })
-          );
-        } catch {}
+      } catch {}
+      try {
+        localStorage.setItem(
+          "dermai_patient_profile",
+          JSON.stringify({
+            fullName: profile.fullName.trim(),
+            profilePicture: finalAvatarUrl,
+            location: profile.district || profile.address.trim(),
+            userId: session.user.id,
+          })
+        );
+      } catch {}
 
-        // 4. Sync metadata to Supabase auth user
-        try {
-          await supabase.auth.updateUser({
-            data: {
-              full_name: profile.fullName.trim(),
-              gender: profile.gender,
-              birthdate: profile.birthdate,
-              birthday: profile.birthdate,
-              phone: profile.contactNumber.trim(),
-              district: profile.district,
-              address: profile.address.trim(),
-              avatar_url: finalAvatarUrl,
-              profile_completed: true,
-            },
-          });
-        } catch {
-          // ignore
-        }
-
-        // 5. Update auth state and notify layout / listeners immediately
-        setIsProfileComplete(true);
-        window.dispatchEvent(new Event("derm_profile_updated"));
-        window.dispatchEvent(new Event("storage"));
-
-        // 6. Record audit log entry
-        logAuditEvent({
-          userId: session.user.id,
-          role: "patient",
-          category: "User",
-          action: "Profile Updated",
-          target: "Personal Profile",
-          details: `${profile.fullName.trim()} updated their personal profile details.`,
-          performerName: profile.fullName.trim() || session.user.email?.split("@")[0],
-          metadata: {
-            district: profile.district,
+      // 4. Sync metadata to Supabase auth user
+      try {
+        const { error: metaError } = await supabase.auth.updateUser({
+          data: {
+            full_name: profile.fullName.trim(),
             gender: profile.gender,
-            hasAvatar: Boolean(finalAvatarUrl),
+            birthdate: profile.birthdate,
+            birthday: profile.birthdate,
+            phone: profile.contactNumber.trim(),
+            district: profile.district,
+            address: profile.address.trim(),
+            avatar_url: finalAvatarUrl,
+            profile_completed: true,
           },
-        }).catch(() => {});
+        });
+        if (metaError) {
+          console.warn("Could not sync auth user metadata:", metaError.message);
+        }
+      } catch (metaErr) {
+        console.warn("Auth user metadata sync error:", metaErr);
       }
+
+      // 5. Update auth state and notify layout / listeners immediately
+      setIsProfileComplete(true);
+      window.dispatchEvent(new Event("derm_profile_updated"));
+      window.dispatchEvent(new Event("storage"));
+
+      // 6. Record audit log entry
+      logAuditEvent({
+        userId: session.user.id,
+        role: "patient",
+        category: "User",
+        action: "Profile Updated",
+        target: "Personal Profile",
+        details: `${profile.fullName.trim()} updated their personal profile details.`,
+        performerName: profile.fullName.trim() || session.user.email?.split("@")[0],
+        metadata: {
+          district: profile.district,
+          gender: profile.gender,
+          hasAvatar: Boolean(finalAvatarUrl),
+        },
+      }).catch(() => {});
 
       if (showIncompleteBanner) {
         setMessage({ type: "success", text: "Profile completed successfully! Redirecting to Dashboard..." });

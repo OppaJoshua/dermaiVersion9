@@ -515,16 +515,51 @@ export default function AdminClinicManagement() {
 
   const modalClinic = applications.find((c) => c.id === reviewModal);
 
-  const openDocument = (url: string) => {
-    if (!url) return;
+  const extractPrivateVerificationDocKey = (rawUrl: string): string | null => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:") || trimmed.startsWith("doc://")) {
+      return null;
+    }
+    const marker = "/clinic-verification-docs/";
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      const idx = trimmed.indexOf(marker);
+      if (idx === -1) return null;
+      return decodeURIComponent(trimmed.slice(idx + marker.length).split("?")[0].split("#")[0]).replace(/^\/+/, "") || null;
+    }
+    const clean = trimmed.split("?")[0].split("#")[0].replace(/^\/+/, "");
+    if (clean.startsWith("clinic-verification-docs/")) {
+      return decodeURIComponent(clean.replace(/^clinic-verification-docs\//, "").replace(/^\/+/, "")) || null;
+    }
+    return decodeURIComponent(clean) || null;
+  };
+
+  const openDocument = async (rawUrl: string) => {
+    if (!rawUrl) return;
+
+    let resolvedUrl = rawUrl;
+    const privateKey = extractPrivateVerificationDocKey(rawUrl);
+    if (privateKey) {
+      const { data, error } = await supabase.storage
+        .from("clinic-verification-docs")
+        .createSignedUrl(privateKey, 3600);
+      if (error || !data?.signedUrl) {
+        console.warn("Failed to create signed URL for verification document:", error?.message || "Storage error");
+        return;
+      }
+      resolvedUrl = data.signedUrl;
+    } else if (rawUrl.startsWith("doc://")) {
+      return;
+    }
+
+    const matchTarget = privateKey || resolvedUrl;
     if (
-      url.startsWith("data:image/") ||
-      url.match(/\.(png|jpe?g|webp|gif|svg)($|\?)/i)
+      resolvedUrl.startsWith("data:image/") ||
+      matchTarget.match(/\.(png|jpe?g|webp|gif|svg)($|\?)/i)
     ) {
-      setPreviewImage(url);
-    } else if (url.startsWith("data:application/pdf")) {
+      setPreviewImage(resolvedUrl);
+    } else if (resolvedUrl.startsWith("data:application/pdf")) {
       try {
-        const arr = url.split(",");
+        const arr = resolvedUrl.split(",");
         const mime = arr[0].match(/:(.*?);/)?.[1] || "application/pdf";
         const bstr = atob(arr[1]);
         let n = bstr.length;
@@ -536,10 +571,10 @@ export default function AdminClinicManagement() {
         const blobUrl = URL.createObjectURL(blob);
         window.open(blobUrl, "_blank");
       } catch {
-        window.open(url, "_blank");
+        window.open(resolvedUrl, "_blank");
       }
     } else {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(resolvedUrl, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -884,7 +919,7 @@ export default function AdminClinicManagement() {
                           View BIR 2303
                         </button>
                       ) : (
-                        <span className="text-xs text-gray-600 italic text-center py-2">Optional / Not added</span>
+                        <span className="text-xs text-gray-600 italic text-center py-2">No file attached</span>
                       )}
                     </div>
                   </div>

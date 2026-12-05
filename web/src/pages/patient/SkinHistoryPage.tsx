@@ -62,6 +62,7 @@ export interface SkinHistoryItem {
   patientReportedImpact?: "Mild" | "Moderate" | "Severe";
   imageUrl?: string;
   wideImageUrl?: string;
+  thumbnailUrl?: string;
   rawPhotoUrl?: string | null;
   rawPhotoUrlWide?: string | null;
   description?: string;
@@ -246,21 +247,11 @@ export default function PatientSkinHistory() {
         return;
       }
 
-      // Supplemental fallbacks from recent scan cache
+      // Supplemental fallback from recent scan cache (matched strictly by analysis_id)
       let lastScanCached: any = null;
       try {
         const raw = localStorage.getItem("dermai_last_scan");
         if (raw) lastScanCached = JSON.parse(raw);
-      } catch { }
-
-      let userStorageFiles: any[] = [];
-      try {
-        const { data: storageFiles } = await supabase.storage
-          .from("scan-uploads")
-          .list(userId, { limit: 100, sortBy: { column: "created_at", order: "desc" } });
-        if (Array.isArray(storageFiles)) {
-          userStorageFiles = storageFiles;
-        }
       } catch { }
 
       const { data, error } = await supabase
@@ -309,115 +300,40 @@ export default function PatientSkinHistory() {
 
           const scanTime = new Date(s.scanned_at).getTime();
 
-          // 1. Resolve Close-up Photo path
+          // 1. Resolve Close-up Photo path (strictly from this scan record or exact analysis_id cache)
           let closeUpRaw: string | null = s.photo_url || null;
           if (closeUpRaw && (closeUpRaw.startsWith("blob:") || closeUpRaw.startsWith("data:"))) {
             closeUpRaw = null;
           }
-          if (!closeUpRaw && lastScanCached) {
-            const matchesId = lastScanCached.analysisId === s.analysis_id;
-            const diff = Math.abs(scanTime - (lastScanCached.timestamp || 0));
-            if (matchesId || diff < 300_000) {
-              const cached = lastScanCached.photoUrl;
-              if (cached && !cached.startsWith("blob:") && !cached.startsWith("data:")) {
-                closeUpRaw = cached;
-              }
-            }
-          }
-          if (!closeUpRaw && userStorageFiles.length > 0) {
-            const closeCandidates = userStorageFiles
-              .filter((f) => f.name.includes("close_up"))
-              .map((f) => ({
-                name: f.name,
-                diff: Math.abs(parseInt(f.name.split("_")[0], 10) - scanTime),
-              }))
-              .filter((f) => !isNaN(f.diff) && f.diff < 600_000)
-              .sort((a, b) => a.diff - b.diff);
-
-            if (closeCandidates.length > 0) {
-              closeUpRaw = `${userId}/${closeCandidates[0].name}`;
+          if (!closeUpRaw && lastScanCached?.analysisId === s.analysis_id) {
+            const cached = lastScanCached.photoUrl;
+            if (cached && !cached.startsWith("blob:") && !cached.startsWith("data:")) {
+              closeUpRaw = cached;
             }
           }
 
-          // 2. Resolve Wide-area Photo path
+          // 2. Resolve Wide-area Photo path (strictly from this scan record or exact analysis_id cache)
           let wideRaw: string | null = s.photo_url_wide || null;
           if (wideRaw && (wideRaw.startsWith("blob:") || wideRaw.startsWith("data:"))) {
             wideRaw = null;
           }
-          if (!wideRaw && lastScanCached) {
-            const matchesId = lastScanCached.analysisId === s.analysis_id;
-            const diff = Math.abs(scanTime - (lastScanCached.timestamp || 0));
-            if (matchesId || diff < 300_000) {
-              const cachedWide = lastScanCached.photoUrlWide;
-              if (cachedWide && !cachedWide.startsWith("blob:") && !cachedWide.startsWith("data:")) {
-                wideRaw = cachedWide;
-              }
+          if (!wideRaw && lastScanCached?.analysisId === s.analysis_id) {
+            const cachedWide = lastScanCached.photoUrlWide;
+            if (cachedWide && !cachedWide.startsWith("blob:") && !cachedWide.startsWith("data:")) {
+              wideRaw = cachedWide;
             }
           }
 
-          // Robust fallback for wideRaw using userStorageFiles
-          if (!wideRaw && userStorageFiles.length > 0) {
-            // Strategy A: Match by exact timestamp from closeUpRaw
-            let matchedByCloseUpTs: string | null = null;
-            if (closeUpRaw) {
-              const closeUpFilename = closeUpRaw.split("/").pop() || "";
-              const closeUpTs = parseInt(closeUpFilename.split("_")[0], 10);
-              if (!isNaN(closeUpTs) && closeUpTs > 0) {
-                const directMatch = userStorageFiles.find((f) => {
-                  const fTs = parseInt(f.name.split("_")[0], 10);
-                  return f.name.includes("wide") && Math.abs(fTs - closeUpTs) < 30_000;
-                });
-                if (directMatch) {
-                  matchedByCloseUpTs = `${userId}/${directMatch.name}`;
-                }
-              }
-            }
+          // 3. Obtain signed URLs independently via storageUtils
+          // (handles relative storage keys and refreshes expired Supabase signed URLs)
+          const [resolvedCloseUp, resolvedWide] = await Promise.all([
+            closeUpRaw ? getSignedSkinPhotoUrl(closeUpRaw) : Promise.resolve(null),
+            wideRaw ? getSignedSkinPhotoUrl(wideRaw) : Promise.resolve(null),
+          ]);
 
-            if (matchedByCloseUpTs) {
-              wideRaw = matchedByCloseUpTs;
-            } else {
-              // Strategy B: Match closest wide candidate to scanTime
-              const wideCandidates = userStorageFiles
-                .filter((f) => f.name.includes("wide"))
-                .map((f) => ({
-                  name: f.name,
-                  diff: Math.abs(parseInt(f.name.split("_")[0], 10) - scanTime),
-                }))
-                .filter((f) => !isNaN(f.diff) && f.diff < 1_200_000)
-                .sort((a, b) => a.diff - b.diff);
-
-              if (wideCandidates.length > 0) {
-                wideRaw = `${userId}/${wideCandidates[0].name}`;
-              }
-            }
-          }
-
-          // 3. Obtain signed URLs for both images
-          let imageUrl: string | undefined = undefined;
-          let wideImageUrl: string | undefined = undefined;
-
-          if (closeUpRaw) {
-            if (closeUpRaw.startsWith("http://") || closeUpRaw.startsWith("https://")) {
-              imageUrl = closeUpRaw;
-            } else {
-              const signed = await getSignedSkinPhotoUrl(closeUpRaw);
-              if (signed) imageUrl = signed;
-            }
-          }
-
-          if (wideRaw) {
-            if (wideRaw.startsWith("http://") || wideRaw.startsWith("https://")) {
-              wideImageUrl = wideRaw;
-            } else {
-              const signed = await getSignedSkinPhotoUrl(wideRaw);
-              if (signed) wideImageUrl = signed;
-            }
-          }
-
-          // Fallback thumbnail: if primary close-up is missing, use wide
-          if (!imageUrl && wideImageUrl) {
-            imageUrl = wideImageUrl;
-          }
+          const imageUrl: string | undefined = resolvedCloseUp || undefined;
+          const wideImageUrl: string | undefined = resolvedWide || undefined;
+          const thumbnailUrl: string | undefined = imageUrl || wideImageUrl;
 
           // 4. Resolve Questionnaire Answers
           let rawQ = s.questionnaire_answers;
@@ -500,7 +416,14 @@ export default function PatientSkinHistory() {
                 ? "Moderate"
                 : "Mild";
 
-          const isCombined = Boolean(imageUrl && wideImageUrl);
+          const isCombined = Boolean(
+            imageUrl &&
+            wideImageUrl &&
+            closeUpRaw &&
+            wideRaw &&
+            closeUpRaw.trim() !== wideRaw.trim() &&
+            imageUrl !== wideImageUrl
+          );
 
           return {
             id: s.analysis_id,
@@ -518,6 +441,7 @@ export default function PatientSkinHistory() {
             patientReportedImpact,
             imageUrl,
             wideImageUrl,
+            thumbnailUrl,
             rawPhotoUrl: closeUpRaw,
             rawPhotoUrlWide: wideRaw,
             description: guide?.definition || condObj?.description || "Preliminary AI assessment.",
@@ -656,20 +580,24 @@ export default function PatientSkinHistory() {
               >
                 <div className="flex items-center gap-5">
                   <div className="w-14 h-14 rounded-xl overflow-hidden ring-4 ring-magenta-50/50 group-hover:ring-magenta-100/50 transition-all shrink-0 bg-magenta-50 relative">
-                    {item.imageUrl && !failedImages[item.id] ? (
-                      <img
-                        src={item.imageUrl}
-                        alt={item.condition}
-                        className="w-full h-full object-cover"
-                        onError={() =>
-                          setFailedImages((prev) => ({ ...prev, [item.id]: true }))
-                        }
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-magenta-600">
-                        <Activity className="w-6 h-6" />
-                      </div>
-                    )}
+                    {(() => {
+                      const thumbnailUrl = item.thumbnailUrl ?? item.imageUrl ?? item.wideImageUrl;
+                      const thumbnailFailedKey = item.imageUrl ? item.id : `wide-${item.id}`;
+                      return thumbnailUrl && !failedImages[thumbnailFailedKey] ? (
+                        <img
+                          src={thumbnailUrl}
+                          alt={item.condition}
+                          className="w-full h-full object-cover"
+                          onError={() =>
+                            setFailedImages((prev) => ({ ...prev, [thumbnailFailedKey]: true }))
+                          }
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-magenta-600">
+                          <Activity className="w-6 h-6" />
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div>
@@ -700,7 +628,7 @@ export default function PatientSkinHistory() {
                         {formatConfidencePercent(item.confidence)} confidence
                       </span>
 
-                      {item.wideImageUrl && (
+                      {item.isCombined && !failedImages[item.id] && !failedImages[`wide-${item.id}`] && (
                         <span className="inline-flex items-center gap-1 bg-magenta-50 text-magenta-700 px-2 py-0.5 rounded-lg border border-magenta-100 text-[11px] font-semibold">
                           <Layers className="w-3 h-3" /> 2 Photos
                         </span>
@@ -1040,21 +968,30 @@ export default function PatientSkinHistory() {
                             </div>
                             <div
                               onClick={() => {
-                                if (selectedItem.imageUrl) {
+                                if (selectedItem.imageUrl && !failedImages[selectedItem.id]) {
                                   setLightboxImage({
                                     url: selectedItem.imageUrl,
                                     title: "Close-Up View",
                                   });
                                 }
                               }}
-                              className="relative aspect-4/3 rounded-xl overflow-hidden bg-white border border-gray-200 group cursor-pointer"
+                              className={cn(
+                                "relative aspect-4/3 rounded-xl overflow-hidden bg-white border border-gray-200 group",
+                                selectedItem.imageUrl && !failedImages[selectedItem.id] ? "cursor-pointer" : ""
+                              )}
                             >
-                              {selectedItem.imageUrl ? (
+                              {selectedItem.imageUrl && !failedImages[selectedItem.id] ? (
                                 <>
                                   <img
                                     src={selectedItem.imageUrl}
                                     alt="Close-up scan photo"
                                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                    onError={() =>
+                                      setFailedImages((prev) => ({
+                                        ...prev,
+                                        [selectedItem.id]: true,
+                                      }))
+                                    }
                                   />
                                   <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
                                     <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/60 text-xs font-semibold backdrop-blur-xs">
@@ -1066,7 +1003,11 @@ export default function PatientSkinHistory() {
                               ) : (
                                 <div className="w-full h-full flex flex-col items-center justify-center text-gray-400 p-4 text-center">
                                   <Activity className="w-8 h-8 text-gray-300 mb-1" />
-                                  <span className="text-xs">No close-up image recorded</span>
+                                  <span className="text-xs">
+                                    {selectedItem.imageUrl
+                                      ? "Unable to load close-up image"
+                                      : "No close-up image recorded"}
+                                  </span>
                                 </div>
                               )}
                             </div>
@@ -1082,7 +1023,7 @@ export default function PatientSkinHistory() {
                             </div>
                             <div
                               onClick={() => {
-                                if (selectedItem.wideImageUrl) {
+                                if (selectedItem.wideImageUrl && !failedImages[`wide-${selectedItem.id}`]) {
                                   setLightboxImage({
                                     url: selectedItem.wideImageUrl,
                                     title: "Wider-Area View",
@@ -1091,7 +1032,7 @@ export default function PatientSkinHistory() {
                               }}
                               className={cn(
                                 "relative aspect-4/3 rounded-xl overflow-hidden bg-white border border-gray-200 group",
-                                selectedItem.wideImageUrl ? "cursor-pointer" : ""
+                                selectedItem.wideImageUrl && !failedImages[`wide-${selectedItem.id}`] ? "cursor-pointer" : ""
                               )}
                             >
                               {selectedItem.wideImageUrl && !failedImages[`wide-${selectedItem.id}`] ? (
@@ -1117,10 +1058,16 @@ export default function PatientSkinHistory() {
                               ) : (
                                 <div className="w-full h-full flex flex-col items-center justify-center text-gray-400 p-4 text-center">
                                   <Info className="w-7 h-7 text-gray-300 mb-1" />
-                                  <span className="text-xs font-medium">Single-view scan</span>
-                                  <span className="text-[11px] text-gray-400 mt-0.5">
-                                    No wide-angle photo was recorded for this analysis.
-                                  </span>
+                                  {selectedItem.wideImageUrl ? (
+                                    <span className="text-xs">Unable to load wider-area image</span>
+                                  ) : (
+                                    <>
+                                      <span className="text-xs font-medium">Single-view scan</span>
+                                      <span className="text-[11px] text-gray-400 mt-0.5">
+                                        No wide-angle photo was recorded for this analysis.
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -1128,12 +1075,14 @@ export default function PatientSkinHistory() {
                         </div>
 
                         {/* Photo assessment feedback */}
-                        {selectedItem.wideImageUrl && (
-                          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-start gap-2">
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                            <span>Both close-up and wider-area photos were verified from your scan records and evaluated by DermAI.</span>
-                          </div>
-                        )}
+                        {selectedItem.isCombined &&
+                          !failedImages[selectedItem.id] &&
+                          !failedImages[`wide-${selectedItem.id}`] && (
+                            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-start gap-2">
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                              <span>Both close-up and wider-area photos were verified from your scan records and evaluated by DermAI.</span>
+                            </div>
+                          )}
 
                         <div className="flex flex-wrap items-center gap-2 pt-2 text-xs text-gray-500">
                           <span className="flex items-center gap-1 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-100">
