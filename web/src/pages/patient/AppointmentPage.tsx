@@ -15,6 +15,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
+  Search,
   HeartPulse,
   AlertCircle,
   Camera,
@@ -25,13 +26,17 @@ import {
   Lock,
   RefreshCw,
   HelpCircle,
+  Sparkles,
+  Briefcase,
+  GraduationCap,
+  Award,
+  Building2,
+  Info,
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
-import { logAuditEvent } from "@/utils/auditLogger";
 import { useAuth } from "@/context/AuthContext";
 import { formatConfidencePercent } from "@/lib/utils";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
-import { createPatientNotification, createDoctorAppointmentNotification } from "@/lib/notificationService";
 import { DoctorAvatar } from "@/components/common/DoctorAvatar";
 import { getDoctorAvatarUrl } from "@/lib/doctorAvatarService";
 import { ModalPortal } from "@/components/common/ModalPortal";
@@ -39,14 +44,11 @@ import {
   type DoctorWeeklySchedule,
   type ConsultationSlot,
   type DayShiftSlotsGroup,
-  timeToMinutes,
+  ALL_DAYS_OF_WEEK,
   formatTime12h,
   normalizeDayName,
-  parseDoctorSchedule,
-  getEffectiveShiftSettings,
+  parseAssignedDoctorSchedule,
   generateDaySlotsForDoctor,
-  computeNextQueueNumber,
-  isClinicOpenOnDay,
   isDoctorOnDutyOnDay,
   getManilaCalendarDate,
 } from "@/lib/schedulingService";
@@ -81,6 +83,12 @@ import {
   clearCheckoutRedirectRecord,
 } from "@/lib/appointmentPaymentService";
 import { resolveAvatarUrl } from "@/utils/storage";
+import {
+  evaluateDoctorConditionMatch,
+  normalizeSupportedSkinCondition,
+  PRELIMINARY_RECOMMENDATION_DISCLAIMER,
+  type DoctorRecommendationMatch,
+} from "@/lib/doctorRecommendations";
 
 const PAYMONGO_PUBLIC_KEY = import.meta.env.VITE_PAYMONGO_PUBLIC_KEY || "";
 
@@ -131,9 +139,16 @@ export type ClinicDoctorItem = {
   dutyEndTime: string;
   dutySchedule?: Record<string, any>;
   weeklySchedule?: DoctorWeeklySchedule;
+  assignedDutySchedule?: DoctorWeeklySchedule | null;
   status?: string;
   maxPatientsPerDay?: number;
   slotIntervalMinutes?: number;
+  yearsOfExperience?: number | null;
+  subspecialty?: string | null;
+  education?: string | null;
+  certifications?: string | null;
+  affiliations?: string | null;
+  isInDemand?: boolean;
 };
 
 export function parseDoctorDutyDays(rawDays: any, rawSchedule?: any): string[] {
@@ -412,6 +427,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
   const [lightboxPhoto, setLightboxPhoto] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submitInFlightRef = useRef(false);
+  const demoSubmitInFlightRef = useRef(false);
 
   // Patient info fields (initialized with persisted draft values if present)
   const [patientName, setPatientName] = useState<string>(() => (isDraftValid ? draft?.patientName : "") || "");
@@ -443,25 +460,31 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
   });
   const [selectedDoctorId, setSelectedDoctorId] = useState<string>(() => (isDraftValid ? draft?.selectedDoctorId : "") || "");
   const [isDoctorDropdownOpen, setIsDoctorDropdownOpen] = useState(false);
+  const [doctorSearchQuery, setDoctorSearchQuery] = useState("");
   const doctorDropdownRef = useRef<HTMLDivElement>(null);
+  const [profileModalDoctorId, setProfileModalDoctorId] = useState<string | null>(null);
+  const [selectedTime, setSelectedTime] = useState<string>(() => (isDraftValid ? draft?.selectedTime : "") || "09:00");
 
-  // Close doctor dropdown when clicking outside or changing date
+  // Close searchable doctor dropdown on outside click or Escape without altering selection or holds
   useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
+    if (!isDoctorDropdownOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
       if (doctorDropdownRef.current && !doctorDropdownRef.current.contains(e.target as Node)) {
         setIsDoctorDropdownOpen(false);
       }
-    }
-    if (isDoctorDropdownOpen) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsDoctorDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [isDoctorDropdownOpen]);
-
-  useEffect(() => {
-    setIsDoctorDropdownOpen(false);
-  }, [selectedDate]);
-  const [selectedTime, setSelectedTime] = useState<string>(() => (isDraftValid ? draft?.selectedTime : "") || "09:00");
   const [calendarMonth, setCalendarMonth] = useState<Date>(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -745,25 +768,6 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     return age >= 0 ? age : null;
   }, [patientBirthdate]);
 
-  // Active chosen doctor on duty (only when explicitly selected or if clinic has exactly 1 doctor)
-  const activeDutyDoctor = useMemo<ClinicDoctorItem | null>(() => {
-    const docs = selectedClinic?.doctors || [];
-    if (docs.length === 0) return null;
-    if (!selectedDoctorId) {
-      if (docs.length === 1) return docs[0];
-      return null;
-    }
-    const found = docs.find((d) => d.id === selectedDoctorId);
-    return found || null;
-  }, [selectedClinic?.doctors, selectedDoctorId]);
-
-  // Only auto-initialize selectedDoctorId if the clinic has exactly 1 doctor
-  useEffect(() => {
-    if (!selectedDoctorId && selectedClinic?.doctors && selectedClinic.doctors.length === 1) {
-      setSelectedDoctorId(selectedClinic.doctors[0].id);
-    }
-  }, [selectedClinic?.doctors, selectedDoctorId]);
-
   // Determine day of week for selectedDate (e.g. "Monday", "Wednesday")
   const dayOfWeekForSelectedDate = useMemo(() => {
     if (!selectedDate) return "";
@@ -775,6 +779,449 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       return "";
     }
   }, [selectedDate]);
+
+  // Doctor specializations helper
+  const getDoctorSpecializations = useCallback((doc: ClinicDoctorItem | null | undefined): string[] => {
+    if (!doc) return [];
+    if (doc.specializations && doc.specializations.length > 0) {
+      return doc.specializations;
+    }
+    if (doc.specialization && typeof doc.specialization === "string") {
+      const parts = doc.specialization.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) return parts;
+    }
+    return ["General Dermatology"];
+  }, []);
+
+  const clinicDoctors = useMemo(() => {
+    return selectedClinic?.doctors || [];
+  }, [selectedClinic?.doctors]);
+
+  const selectedScanCondition = useMemo(() => {
+    return normalizeSupportedSkinCondition(selectedScan?.conditionName);
+  }, [selectedScan?.conditionName]);
+
+  const rankedClinicDoctors = useMemo<
+    Array<{ doc: ClinicDoctorItem; recommendation: DoctorRecommendationMatch }>
+  >(() => {
+    return clinicDoctors
+      .map((doc, index) => ({
+        doc,
+        index,
+        recommendation: evaluateDoctorConditionMatch(
+          {
+            specializations: doc.specializations,
+            specialization: doc.specialization,
+            subspecialty: doc.subspecialty,
+          },
+          selectedScan?.conditionName
+        ),
+      }))
+      .sort((a, b) => {
+        const recDiff = Number(b.recommendation.isRecommended) - Number(a.recommendation.isRecommended);
+        if (recDiff !== 0) return recDiff;
+        const demandDiff = Number(Boolean(b.doc.isInDemand)) - Number(Boolean(a.doc.isInDemand));
+        if (demandDiff !== 0) return demandDiff;
+        return a.index - b.index;
+      })
+      .map(({ doc, recommendation }) => ({ doc, recommendation }));
+  }, [clinicDoctors, selectedScan?.conditionName]);
+
+  const [existingBookings, setExistingBookings] = useState<any[]>([]);
+  const [clinicBookingsForDate, setClinicBookingsForDate] = useState<any[]>([]);
+  const [occupancyDateKey, setOccupancyDateKey] = useState<string>("");
+  const [loadingBookings, setLoadingBookings] = useState(false);
+  const [hasAuthoritativeOccupancy, setHasAuthoritativeOccupancy] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState<string | null>(null);
+  const [realtimeRefreshTick, setRealtimeRefreshTick] = useState(0);
+  const [, setSlotConflictWarning] = useState<string | null>(null);
+
+  // Authoritative slot availability trackers (database is single source of truth;
+  // availabilityTrackerRef is scoped to the selected doctor, clinicAvailabilityTrackerRef keeps clinic-wide occupancy for the date)
+  const fetchBookingsSeqRef = useRef<number>(0);
+  const availabilityTrackerRef = useRef<SlotAvailabilityTracker>(new SlotAvailabilityTracker());
+  const clinicAvailabilityTrackerRef = useRef<SlotAvailabilityTracker>(new SlotAvailabilityTracker());
+  const heldSlotTrackerRef = useRef<HeldSlotTracker>(new HeldSlotTracker());
+  const [myActiveHold, setMyActiveHold] = useState<HeldSlotMetadata | null>(() => heldSlotTrackerRef.current.get());
+
+  const currentOccupancyKey = selectedClinic?.id && selectedDate
+    ? `${String(selectedClinic.id)}|${selectedDate}`
+    : "";
+  const isOccupancyCurrentForDate = Boolean(
+    currentOccupancyKey &&
+    hasAuthoritativeOccupancy &&
+    !availabilityError &&
+    occupancyDateKey === currentOccupancyKey
+  );
+  const isDateAvailabilityPending = Boolean(
+    selectedClinic?.id &&
+    selectedDate &&
+    !availabilityError &&
+    (!isOccupancyCurrentForDate || loadingBookings)
+  );
+
+  // Strictly compute eligible doctors for the currently selected appointment date using:
+  // 1. Active status
+  // 2. Explicitly saved valid duty_schedule (parseAssignedDoctorSchedule; never raw DB defaults)
+  // 3. Valid shift(s) on selectedDate
+  // 4. >= 1 genuinely bookable slot via generateDaySlotsForDoctor() + authoritative clinic occupancy (preserving own active hold)
+  const eligibleClinicDoctors = useMemo<
+    Array<{
+      doc: ClinicDoctorItem;
+      recommendation: DoctorRecommendationMatch;
+      availableSlotCount: number;
+      shiftCount: number;
+      hasOwnHold: boolean;
+    }>
+  >(() => {
+    if (!selectedClinic || !selectedDate || !dayOfWeekForSelectedDate || !isOccupancyCurrentForDate) {
+      return [];
+    }
+
+    const clinicSchedule = {
+      openTime: selectedClinic.openTime,
+      closeTime: selectedClinic.closeTime,
+      operatingDays: selectedClinic.operatingDays,
+    };
+    const clinicDefaults = {
+      defaultSlotIntervalMinutes: selectedClinic.slotIntervalMinutes || 30,
+      openTime: selectedClinic.openTime,
+      closeTime: selectedClinic.closeTime,
+      operatingDays: selectedClinic.operatingDays,
+    };
+
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const isToday = selectedDate === todayStr;
+    const currentMinutesNow = now.getHours() * 60 + now.getMinutes();
+
+    const eligible: Array<{
+      doc: ClinicDoctorItem;
+      recommendation: DoctorRecommendationMatch;
+      availableSlotCount: number;
+      shiftCount: number;
+      hasOwnHold: boolean;
+    }> = [];
+
+    for (const { doc, recommendation } of rankedClinicDoctors) {
+      // 1. Active affiliation check
+      const statusLower = String(doc.status || "").trim().toLowerCase();
+      if (statusLower !== "active") continue;
+
+      // 2. Explicitly configured saved duty schedule only (never DB defaults)
+      const assignedSchedule = doc.assignedDutySchedule || null;
+      if (!assignedSchedule) continue;
+
+      // 3. Must have at least one valid shift on the selected consultation date
+      if (!isDoctorOnDutyOnDay(doc, dayOfWeekForSelectedDate, clinicSchedule)) continue;
+
+      // 4. Generate exact slots using the same authoritative generator & occupancy source
+      const shiftGroups = generateDaySlotsForDoctor({
+        doctorSchedule: assignedSchedule,
+        dayOfWeek: dayOfWeekForSelectedDate,
+        doctorId: doc.id,
+        clinicDefaults,
+        existingAppointments: clinicBookingsForDate,
+        isToday,
+        currentMinutesNow,
+      });
+
+      if (shiftGroups.length === 0) continue;
+
+      const slots = shiftGroups.flatMap((g) => g.slots);
+      let hasOwnHold = false;
+      let availableSlotCount = 0;
+
+      for (const slot of slots) {
+        const isOwnHold = Boolean(
+          myActiveHold &&
+          myActiveHold.clinicId === String(selectedClinic.id) &&
+          myActiveHold.date === selectedDate &&
+          myActiveHold.slotTime === slot.slotTime &&
+          doctorScopesOverlap(myActiveHold.doctorId, doc.id)
+        );
+        if (isOwnHold) hasOwnHold = true;
+        if (slot.isAvailable || isOwnHold) {
+          availableSlotCount += 1;
+        }
+      }
+
+      if (availableSlotCount === 0) continue;
+
+      eligible.push({
+        doc,
+        recommendation,
+        availableSlotCount,
+        shiftCount: shiftGroups.length,
+        hasOwnHold,
+      });
+    }
+
+    return eligible;
+  }, [
+    selectedClinic,
+    selectedDate,
+    dayOfWeekForSelectedDate,
+    isOccupancyCurrentForDate,
+    rankedClinicDoctors,
+    clinicBookingsForDate,
+    myActiveHold,
+  ]);
+
+  // Active chosen doctor (must be eligible for selectedDate, or matching an active hold on the held date)
+  const activeDutyDoctor = useMemo<ClinicDoctorItem | null>(() => {
+    if (!selectedDoctorId) return null;
+    const eligibleMatch = eligibleClinicDoctors.find((entry) => entry.doc.id === selectedDoctorId);
+    if (eligibleMatch) return eligibleMatch.doc;
+
+    // While authoritative occupancy for a newly chosen date is still loading, preserve a configured on-duty doctor
+    if (!isOccupancyCurrentForDate && !availabilityError) {
+      const candidate = clinicDoctors.find((d) => d.id === selectedDoctorId) || null;
+      if (
+        candidate &&
+        String(candidate.status || "").trim().toLowerCase() === "active" &&
+        candidate.assignedDutySchedule &&
+        dayOfWeekForSelectedDate &&
+        isDoctorOnDutyOnDay(candidate, dayOfWeekForSelectedDate, {
+          openTime: selectedClinic?.openTime,
+          closeTime: selectedClinic?.closeTime,
+          operatingDays: selectedClinic?.operatingDays,
+        })
+      ) {
+        return candidate;
+      }
+    }
+
+    // Never drop a doctor with a verified matching active payment hold on the exact held date
+    if (
+      myActiveHold &&
+      myActiveHold.clinicId === String(selectedClinic?.id || "") &&
+      myActiveHold.date === selectedDate &&
+      doctorScopesOverlap(myActiveHold.doctorId, selectedDoctorId)
+    ) {
+      const heldDoc = clinicDoctors.find((d) => d.id === selectedDoctorId) || null;
+      if (heldDoc?.assignedDutySchedule) return heldDoc;
+    }
+
+    return null;
+  }, [
+    selectedDoctorId,
+    eligibleClinicDoctors,
+    isOccupancyCurrentForDate,
+    availabilityError,
+    clinicDoctors,
+    dayOfWeekForSelectedDate,
+    selectedClinic?.id,
+    selectedClinic?.openTime,
+    selectedClinic?.closeTime,
+    selectedClinic?.operatingDays,
+    myActiveHold,
+    selectedDate,
+  ]);
+
+  // Compute the authoritative doctor selection synchronously once the new date's occupancy settles
+  // so eligibility, selection, and auto-selection apply together without intermediate flashes.
+  const resolvedDoctorIdForDate = useMemo(() => {
+    if (loadingClinic || !selectedClinic || !isOccupancyCurrentForDate) {
+      return selectedDoctorId;
+    }
+
+    if (selectedDoctorId) {
+      const stillEligible = eligibleClinicDoctors.some((entry) => entry.doc.id === selectedDoctorId);
+      const isValidHeldDoctor = Boolean(
+        myActiveHold &&
+        myActiveHold.clinicId === String(selectedClinic.id) &&
+        myActiveHold.date === selectedDate &&
+        doctorScopesOverlap(myActiveHold.doctorId, selectedDoctorId) &&
+        clinicDoctors.some((d) => d.id === selectedDoctorId && Boolean(d.assignedDutySchedule))
+      );
+
+      if (stillEligible || isValidHeldDoctor) {
+        return selectedDoctorId;
+      }
+    }
+
+    if (eligibleClinicDoctors.length === 1) {
+      return eligibleClinicDoctors[0].doc.id;
+    }
+
+    return "";
+  }, [
+    loadingClinic,
+    selectedClinic,
+    isOccupancyCurrentForDate,
+    selectedDoctorId,
+    eligibleClinicDoctors,
+    myActiveHold,
+    selectedDate,
+    clinicDoctors,
+  ]);
+
+  // Synchronize selectedDoctorId state safely when date or availability changes:
+  // - Clear invalid selection + stale time slot if previously selected doctor is no longer eligible
+  // - Preserve a valid active payment hold when held doctor & date match
+  // - Auto-select only when exactly ONE eligible doctor exists for the selected date
+  useEffect(() => {
+    if (loadingClinic || !selectedClinic || !isOccupancyCurrentForDate) return;
+    if (resolvedDoctorIdForDate === selectedDoctorId) return;
+
+    setSelectedDoctorId(resolvedDoctorIdForDate);
+    if (!resolvedDoctorIdForDate) {
+      setSelectedTime("");
+      setSlotConflictWarning(null);
+    } else {
+      const holdMatchesResolved = Boolean(
+        myActiveHold &&
+        myActiveHold.clinicId === String(selectedClinic.id) &&
+        myActiveHold.date === selectedDate &&
+        doctorScopesOverlap(myActiveHold.doctorId, resolvedDoctorIdForDate)
+      );
+      if (!holdMatchesResolved) {
+        setSelectedTime("");
+        setSlotConflictWarning(null);
+      }
+    }
+  }, [
+    loadingClinic,
+    selectedClinic,
+    isOccupancyCurrentForDate,
+    resolvedDoctorIdForDate,
+    selectedDoctorId,
+    myActiveHold,
+    selectedDate,
+  ]);
+
+  // Preserve the last settled Attending Dermatologist view for the current clinic while a new date loads
+  // so switching dates transitions smoothly without flickering to an empty or blank-spinner state.
+  const [settledDoctorView, setSettledDoctorView] = useState<{
+    clinicId: string;
+    eligibleDoctors: typeof eligibleClinicDoctors;
+    selectedDoctorId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (loadingClinic || !selectedClinic?.id || !isOccupancyCurrentForDate) return;
+    setSettledDoctorView({
+      clinicId: String(selectedClinic.id),
+      eligibleDoctors: eligibleClinicDoctors,
+      selectedDoctorId: resolvedDoctorIdForDate,
+    });
+  }, [
+    loadingClinic,
+    selectedClinic?.id,
+    isOccupancyCurrentForDate,
+    eligibleClinicDoctors,
+    resolvedDoctorIdForDate,
+  ]);
+
+  const hasSettledDoctorViewForClinic = Boolean(
+    settledDoctorView &&
+    selectedClinic?.id &&
+    settledDoctorView.clinicId === String(selectedClinic.id)
+  );
+  const useSettledViewDuringLoad = isDateAvailabilityPending && hasSettledDoctorViewForClinic;
+
+  const displayedEligibleDoctors = useSettledViewDuringLoad
+    ? settledDoctorView!.eligibleDoctors
+    : eligibleClinicDoctors;
+
+  const displayedSelectedDoctorId = useSettledViewDuringLoad
+    ? settledDoctorView!.selectedDoctorId
+    : resolvedDoctorIdForDate;
+
+  const activeEligibleEntry = useMemo(() => {
+    if (!displayedSelectedDoctorId) return null;
+    return displayedEligibleDoctors.find((entry) => entry.doc.id === displayedSelectedDoctorId) || null;
+  }, [displayedEligibleDoctors, displayedSelectedDoctorId]);
+
+  const hasRecommendedEligibleDoctor = useMemo(() => {
+    return displayedEligibleDoctors.some((entry) => entry.recommendation.isRecommended);
+  }, [displayedEligibleDoctors]);
+
+  const filteredEligibleDoctors = useMemo(() => {
+    const query = doctorSearchQuery.trim().toLowerCase();
+    if (!query) return eligibleClinicDoctors;
+    return eligibleClinicDoctors.filter(({ doc, recommendation }) => {
+      const specs = getDoctorSpecializations(doc).join(" ").toLowerCase();
+      return (
+        doc.name.toLowerCase().includes(query) ||
+        specs.includes(query) ||
+        (doc.subspecialty || "").toLowerCase().includes(query) ||
+        (recommendation.reason || "").toLowerCase().includes(query)
+      );
+    });
+  }, [eligibleClinicDoctors, doctorSearchQuery, getDoctorSpecializations]);
+
+  const profileModalDoctorEntry = useMemo(() => {
+    if (!profileModalDoctorId) return null;
+    const eligibleEntry = eligibleClinicDoctors.find((entry) => entry.doc.id === profileModalDoctorId);
+    if (eligibleEntry) {
+      return {
+        doc: eligibleEntry.doc,
+        recommendation: eligibleEntry.recommendation,
+        isEligibleForSelectedDate: true,
+        availableSlotCount: eligibleEntry.availableSlotCount,
+        hasOwnHold: eligibleEntry.hasOwnHold,
+      };
+    }
+    const fallbackEntry = rankedClinicDoctors.find((entry) => entry.doc.id === profileModalDoctorId);
+    if (!fallbackEntry) return null;
+    return {
+      doc: fallbackEntry.doc,
+      recommendation: fallbackEntry.recommendation,
+      isEligibleForSelectedDate: false,
+      availableSlotCount: 0,
+      hasOwnHold: false,
+    };
+  }, [eligibleClinicDoctors, rankedClinicDoctors, profileModalDoctorId]);
+
+  const handleDoctorSelect = useCallback(
+    (doc: ClinicDoctorItem) => {
+      setIsDoctorDropdownOpen(false);
+      setDoctorSearchQuery("");
+      if (doc.id === selectedDoctorId) return;
+      setSelectedDoctorId(doc.id);
+      setSlotConflictWarning(null);
+      const holdMatchesTarget = Boolean(
+        myActiveHold &&
+        myActiveHold.clinicId === String(selectedClinic?.id || "") &&
+        myActiveHold.date === selectedDate &&
+        doctorScopesOverlap(myActiveHold.doctorId, doc.id)
+      );
+      if (holdMatchesTarget && myActiveHold?.slotTime) {
+        setSelectedTime(myActiveHold.slotTime);
+      } else {
+        setSelectedTime("");
+      }
+    },
+    [selectedDoctorId, myActiveHold, selectedClinic?.id, selectedDate]
+  );
+
+  const handleCalendarDateSelect = useCallback(
+    (nextDate: string) => {
+      if (!nextDate || nextDate === selectedDate) return;
+      setSelectedDate(nextDate);
+      setIsDoctorDropdownOpen(false);
+      setDoctorSearchQuery("");
+      setSlotConflictWarning(null);
+
+      const holdMatchesNewDate = Boolean(
+        myActiveHold &&
+        myActiveHold.clinicId === String(selectedClinic?.id || "") &&
+        myActiveHold.date === nextDate
+      );
+
+      if (holdMatchesNewDate && myActiveHold) {
+        if (myActiveHold.doctorId && clinicDoctors.some((d) => d.id === myActiveHold.doctorId && Boolean(d.assignedDutySchedule))) {
+          setSelectedDoctorId(myActiveHold.doctorId);
+        }
+        setSelectedTime(myActiveHold.slotTime || "");
+      } else {
+        setSelectedTime("");
+      }
+    },
+    [selectedDate, myActiveHold, selectedClinic?.id, clinicDoctors]
+  );
 
   // Generate calendar days for the current calendarMonth (42 cells to support full 6 weeks)
   const calendarDays = useMemo(() => {
@@ -807,14 +1254,16 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       const isToday = dateStr === todayStr;
 
       const dayOfWeek = d.toLocaleDateString("en-US", { weekday: "long" });
-      const onDutyDocs = doctors.filter((doc) => isDoctorOnDutyOnDay(doc, dayOfWeek, clinicSchedule));
+      // Only active doctors with an explicitly saved duty_schedule count as on-duty for any calendar day
+      const onDutyDocs = doctors.filter(
+        (doc) =>
+          String(doc.status || "").trim().toLowerCase() === "active" &&
+          Boolean(doc.assignedDutySchedule) &&
+          isDoctorOnDutyOnDay(doc, dayOfWeek, clinicSchedule)
+      );
 
-      // Strictly evaluate availability based on the SELECTED doctor's schedule!
-      const isSelectedDocOnDuty = activeDutyDoctor
-        ? isDoctorOnDutyOnDay(activeDutyDoctor, dayOfWeek, clinicSchedule)
-        : onDutyDocs.length > 0;
-
-      const isDisabled = isPast || isTooFar || !isSelectedDocOnDuty;
+      const hasDoctorsOnDuty = onDutyDocs.length > 0;
+      const isDisabled = isPast || isTooFar || !hasDoctorsOnDuty;
 
       return {
         dateStr,
@@ -825,12 +1274,12 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
         isDisabled,
         isToday,
         onDutyDocs,
-        hasDoctorsOnDuty: isSelectedDocOnDuty,
+        hasDoctorsOnDuty,
       };
     });
-  }, [calendarMonth, selectedClinic?.doctors, activeDutyDoctor, selectedClinic?.openTime, selectedClinic?.closeTime, selectedClinic?.operatingDays]);
+  }, [calendarMonth, selectedClinic?.doctors, selectedClinic?.openTime, selectedClinic?.closeTime, selectedClinic?.operatingDays]);
 
-  // Filter doctors who are on duty on this day of week
+  // Filter active, schedule-configured doctors who are on duty on this day of week
   const onDutyDoctorsForDate = useMemo(() => {
     if (!selectedClinic?.doctors || selectedClinic.doctors.length === 0) return [];
     if (!dayOfWeekForSelectedDate) return [];
@@ -841,70 +1290,28 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       operatingDays: selectedClinic.operatingDays,
     };
 
-    return selectedClinic.doctors.filter((doc) =>
-      isDoctorOnDutyOnDay(doc, dayOfWeekForSelectedDate, clinicSchedule)
+    return selectedClinic.doctors.filter(
+      (doc) =>
+        String(doc.status || "").trim().toLowerCase() === "active" &&
+        Boolean(doc.assignedDutySchedule) &&
+        isDoctorOnDutyOnDay(doc, dayOfWeekForSelectedDate, clinicSchedule)
     );
   }, [selectedClinic?.doctors, dayOfWeekForSelectedDate, selectedClinic?.openTime, selectedClinic?.closeTime, selectedClinic?.operatingDays]);
 
-  // Doctor consultation schedule hours summary for selected date
+  // Doctor consultation schedule hours summary for selected date (actual saved schedule only)
   const activeDoctorHours = useMemo(() => {
-    if (!activeDutyDoctor) {
-      return "General Consultation";
+    if (!activeDutyDoctor || !activeDutyDoctor.assignedDutySchedule) {
+      return "Select consultation slot";
     }
-    const docSched =
-      activeDutyDoctor.weeklySchedule ||
-      parseDoctorSchedule(activeDutyDoctor.dutySchedule, activeDutyDoctor.dutyDays);
-    const shifts = docSched.weeklyShifts[normalizeDayName(dayOfWeekForSelectedDate)] || [];
+    const shifts =
+      activeDutyDoctor.assignedDutySchedule.weeklyShifts[normalizeDayName(dayOfWeekForSelectedDate)] || [];
     if (shifts.length === 0) {
-      return `${formatTime12h(activeDutyDoctor.dutyStartTime || "08:00")} – ${formatTime12h(activeDutyDoctor.dutyEndTime || "17:00")}`;
+      return "No configured shifts";
     }
     return shifts
       .map((s) => `${formatTime12h(s.startTime)} – ${formatTime12h(s.endTime)}`)
       .join(", ");
   }, [activeDutyDoctor, dayOfWeekForSelectedDate]);
-
-  // Doctor specializations helper
-  const getDoctorSpecializations = useCallback((doc: ClinicDoctorItem | null | undefined): string[] => {
-    if (!doc) return [];
-    if (doc.specializations && doc.specializations.length > 0) {
-      return doc.specializations;
-    }
-    if (doc.specialization && typeof doc.specialization === "string") {
-      const parts = doc.specialization.split(",").map((s) => s.trim()).filter(Boolean);
-      if (parts.length > 0) return parts;
-    }
-    return ["General Dermatology"];
-  }, []);
-
-  const activeDoctorSpecializations = useMemo(() => {
-    return getDoctorSpecializations(activeDutyDoctor);
-  }, [activeDutyDoctor, getDoctorSpecializations]);
-
-  const clinicDoctors = useMemo(() => {
-    return selectedClinic?.doctors || [];
-  }, [selectedClinic?.doctors]);
-
-  const handleDoctorSelect = useCallback(
-    (doc: ClinicDoctorItem) => {
-      setSelectedDoctorId(doc.id);
-      setIsDoctorDropdownOpen(false);
-    },
-    []
-  );
-
-  const [existingBookings, setExistingBookings] = useState<any[]>([]);
-  const [loadingBookings, setLoadingBookings] = useState(false);
-  const [hasAuthoritativeOccupancy, setHasAuthoritativeOccupancy] = useState(false);
-  const [availabilityError, setAvailabilityError] = useState<string | null>(null);
-  const [realtimeRefreshTick, setRealtimeRefreshTick] = useState(0);
-  const [, setSlotConflictWarning] = useState<string | null>(null);
-
-  // Authoritative slot availability tracker (database is single source of truth;
-  // Realtime broadcasts are short-lived hints superseded only by fetches started after the event)
-  const fetchBookingsSeqRef = useRef<number>(0);
-  const availabilityTrackerRef = useRef<SlotAvailabilityTracker>(new SlotAvailabilityTracker());
-  const heldSlotTrackerRef = useRef<HeldSlotTracker>(new HeldSlotTracker());
-  const [myActiveHold, setMyActiveHold] = useState<HeldSlotMetadata | null>(() => heldSlotTrackerRef.current.get());
 
   // Discover and synchronize current authenticated patient's own active hold securely
   useEffect(() => {
@@ -998,15 +1405,22 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     };
   }, [user?.id, selectedClinic?.id]);
 
-  // Keep tracker view synchronized with selected clinic, date, and doctor
+  // Keep tracker views synchronized with selected clinic, date, and doctor
   useEffect(() => {
     if (!selectedDate) return;
+    const scopeKey = String(selectedClinic?.id || "");
     availabilityTrackerRef.current.setView(
       selectedDate,
       activeDutyDoctor?.id,
-      String(selectedClinic?.id || "")
+      scopeKey
+    );
+    clinicAvailabilityTrackerRef.current.setView(
+      selectedDate,
+      null,
+      scopeKey
     );
     setExistingBookings(availabilityTrackerRef.current.visible());
+    setClinicBookingsForDate(clinicAvailabilityTrackerRef.current.visible());
   }, [selectedDate, activeDutyDoctor?.id, selectedClinic?.id]);
 
   // Clear slot conflict warning when date or doctor changes
@@ -1023,10 +1437,16 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     pollingIntervalMs: 5000,
     onRefresh: (payload?: BroadcastSlotChangePayload) => {
       if (selectedDate) {
+        const scopeKey = String(selectedClinic?.id || "");
         availabilityTrackerRef.current.setView(
           selectedDate,
           activeDutyDoctor?.id,
-          String(selectedClinic?.id || "")
+          scopeKey
+        );
+        clinicAvailabilityTrackerRef.current.setView(
+          selectedDate,
+          null,
+          scopeKey
         );
       }
 
@@ -1079,8 +1499,18 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           changeType: payload.changeType,
           timestamp: payload.timestamp,
         });
+        const clinicChanged = clinicAvailabilityTrackerRef.current.applyEvent({
+          date: payloadDate,
+          slotTime: timeClean,
+          doctorId: payload.doctorId,
+          changeType: payload.changeType,
+          timestamp: payload.timestamp,
+        });
         if (changed) {
           setExistingBookings(availabilityTrackerRef.current.visible());
+        }
+        if (clinicChanged) {
+          setClinicBookingsForDate(clinicAvailabilityTrackerRef.current.visible());
         }
       }
 
@@ -1153,6 +1583,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
 
       const scopeKey = String(clinicId);
       availabilityTrackerRef.current.setView(selectedDate, activeDutyDoctor?.id, scopeKey);
+      clinicAvailabilityTrackerRef.current.setView(selectedDate, null, scopeKey);
       const fetchStartedAt = Date.now();
       setLoadingBookings(true);
 
@@ -1164,13 +1595,20 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           date: selectedDate,
           doctorId: null,
         });
-        if (!cancelled) {
+        if (!cancelled && currentSeq === fetchBookingsSeqRef.current) {
           const nextVisible = availabilityTrackerRef.current.applyAuthoritative(
             authoritativeSlots,
             fetchStartedAt,
             { forDate: selectedDate, scopeKey }
           );
+          const nextClinicVisible = clinicAvailabilityTrackerRef.current.applyAuthoritative(
+            authoritativeSlots,
+            fetchStartedAt,
+            { forDate: selectedDate, scopeKey }
+          );
           setExistingBookings(nextVisible);
+          setClinicBookingsForDate(nextClinicVisible);
+          setOccupancyDateKey(`${scopeKey}|${selectedDate}`);
           setHasAuthoritativeOccupancy(true);
           setAvailabilityError(null);
         }
@@ -1178,8 +1616,9 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
         // On transient RPC failure, preserve the existing tracker state (unknown != free;
         // never overwrite known reservations with an RLS-filtered table query).
         console.debug("[AppointmentPage] authoritative slots fetch note:", rpcErr);
-        if (!cancelled) {
+        if (!cancelled && currentSeq === fetchBookingsSeqRef.current) {
           setExistingBookings(availabilityTrackerRef.current.visible());
+          setClinicBookingsForDate(clinicAvailabilityTrackerRef.current.visible());
           setHasAuthoritativeOccupancy(false);
           setAvailabilityError(
             "Unable to verify real-time slot availability for this date. Booking is paused to prevent double-booking."
@@ -1212,9 +1651,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     const isToday = selectedDate === todayStr;
     const currentMinutesNow = now.getHours() * 60 + now.getMinutes();
 
-    const docSchedule =
-      activeDutyDoctor.weeklySchedule ||
-      parseDoctorSchedule(activeDutyDoctor.dutySchedule, activeDutyDoctor.dutyDays);
+    const docSchedule = activeDutyDoctor.assignedDutySchedule || null;
+    if (!docSchedule) return [];
 
     const clinicDefaults = {
       defaultSlotIntervalMinutes: selectedClinic?.slotIntervalMinutes || 30,
@@ -1496,6 +1934,56 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           } catch { }
         }
 
+        // Companion public-safe doctor profile details (explicit allowlist only — never select email, contact_number, prc_license, user_id, or "*")
+        const doctorProfileMap = new Map<
+          string,
+          {
+            yearsOfExperience: number | null;
+            subspecialty: string | null;
+            education: string | null;
+            certifications: string | null;
+            affiliations: string | null;
+          }
+        >();
+        try {
+          const profileClinicId = String(data?.clinic_id || targetClinicId || "");
+          if (profileClinicId && isValidUuid(profileClinicId)) {
+            const { data: profileRows, error: profileErr } = await supabase
+              .from("clinic_doctor")
+              .select("doctor_id, years_of_experience, subspecialty, education, certifications, affiliations")
+              .eq("clinic_id", profileClinicId);
+            if (!profileErr && Array.isArray(profileRows)) {
+              profileRows.forEach((row: any) => {
+                if (row?.doctor_id) {
+                  doctorProfileMap.set(String(row.doctor_id), {
+                    yearsOfExperience: row.years_of_experience != null ? Number(row.years_of_experience) : null,
+                    subspecialty: typeof row.subspecialty === "string" ? row.subspecialty.trim() || null : null,
+                    education: typeof row.education === "string" ? row.education.trim() || null : null,
+                    certifications: typeof row.certifications === "string" ? row.certifications.trim() || null : null,
+                    affiliations: typeof row.affiliations === "string" ? row.affiliations.trim() || null : null,
+                  });
+                }
+              });
+            }
+          }
+        } catch {
+          // Isolated fail-safe: booking continues normally without optional doctor background fields
+        }
+
+        // Trusted server-side In-Demand Doctor RPC (isolated fail-safe — never count appointments in browser)
+        const inDemandDoctorIds = new Set<string>();
+        try {
+          const { data: inDemandRows, error: inDemandErr } = await supabase.rpc("get_in_demand_doctor_ids");
+          if (!inDemandErr && Array.isArray(inDemandRows)) {
+            inDemandRows.forEach((row: any) => {
+              const dId = typeof row === "string" ? row : row?.doctor_id;
+              if (dId) inDemandDoctorIds.add(String(dId));
+            });
+          }
+        } catch {
+          // Isolated fail-safe: booking continues normally without in-demand badges
+        }
+
         // Map raw doctor rows to ClinicDoctorItem objects
         const doctorsList: ClinicDoctorItem[] = rawDoctorRows
           .filter((d: any) => {
@@ -1507,36 +1995,25 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
 
             const rawSchedObj = d.duty_schedule ?? d.dutySchedule;
             const rawDaysVal = d.duty_days ?? d.dutyDays;
-            const isExplicitlyEmptyDays =
-              (Array.isArray(rawDaysVal) && rawDaysVal.length === 0) ||
-              (typeof rawDaysVal === "string" && rawDaysVal.replace(/[{}\[\]"'\s]/g, "") === "");
 
-            const hasExplicitWeeklyShifts = Boolean(
-              rawSchedObj &&
-                typeof rawSchedObj === "object" &&
-                !Array.isArray(rawSchedObj) &&
-                rawSchedObj.weeklyShifts &&
-                typeof rawSchedObj.weeklyShifts === "object"
-            );
+            // Authoritative saved schedule ONLY (never synthesize Mon–Fri or 9 AM–5 PM from DB defaults when duty_schedule is NULL)
+            const assignedDutySchedule = parseAssignedDoctorSchedule({
+              duty_schedule: rawSchedObj,
+              duty_days: rawDaysVal,
+              duty_start_time: d.duty_start_time ?? d.dutyStartTime,
+              duty_end_time: d.duty_end_time ?? d.dutyEndTime,
+            });
 
-            const weeklySched = parseDoctorSchedule(
-              rawSchedObj,
-              rawDaysVal,
-              d.duty_start_time || d.dutyStartTime || "08:00",
-              d.duty_end_time || d.dutyEndTime || "17:00"
-            );
+            const pDays = assignedDutySchedule
+              ? Object.keys(assignedDutySchedule.weeklyShifts).filter(
+                  (day) => assignedDutySchedule.weeklyShifts[day] && assignedDutySchedule.weeklyShifts[day].length > 0
+                )
+              : [];
 
-            let pDays = Object.keys(weeklySched.weeklyShifts).filter(
-              (day) => weeklySched.weeklyShifts[day] && weeklySched.weeklyShifts[day].length > 0
-            );
-            if (!isExplicitlyEmptyDays && !hasExplicitWeeklyShifts && pDays.length === 0) {
-              pDays = parseDoctorDutyDays(rawDaysVal, rawSchedObj);
-            }
-
-            const startT = d.duty_start_time || d.dutyStartTime || "08:00";
-            const endT = d.duty_end_time || d.dutyEndTime || "17:00";
-            const maxPatients = weeklySched.maxPatientsPerShift || 10;
-            const slotInterval = weeklySched.slotIntervalMinutes || 30;
+            const startT = assignedDutySchedule ? (d.duty_start_time || d.dutyStartTime || "") : "";
+            const endT = assignedDutySchedule ? (d.duty_end_time || d.dutyEndTime || "") : "";
+            const maxPatients = assignedDutySchedule?.maxPatientsPerShift || 10;
+            const slotInterval = assignedDutySchedule?.slotIntervalMinutes || 30;
 
             // Optional specialization fallback lookup from local cache (never overrides database schedule)
             let localMatch: any = null;
@@ -1558,14 +2035,6 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                 }
               }
             } catch { }
-
-            // Tier 4B: Only default to Mon-Fri for legacy unconfigured records where BOTH duty_days and duty_schedule are NULL/undefined
-            const isLegacyNullSchedule =
-              (rawDaysVal === null || rawDaysVal === undefined) &&
-              (rawSchedObj === null || rawSchedObj === undefined);
-            if (pDays.length === 0 && isLegacyNullSchedule) {
-              pDays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
-            }
 
             // Real specializations extraction (junction table, local cache, or fields)
             let resolvedSpecializations: string[] = [];
@@ -1620,8 +2089,11 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
               resolvedPhoto = getDoctorPhoto({ id: d.doctor_id || d.id, photo_url: d.photo_url, photo: d.photo });
             }
 
+            const resolvedDocId = String(d.doctor_id || d.id || `doc-${docName}`);
+            const publicProfile = doctorProfileMap.get(resolvedDocId);
+
             return {
-              id: String(d.doctor_id || d.id || `doc-${docName}`),
+              id: resolvedDocId,
               name: docName,
               specialization: specStr,
               specializations: resolvedSpecializations,
@@ -1629,11 +2101,18 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
               dutyDays: pDays,
               dutyStartTime: startT,
               dutyEndTime: endT,
-              dutySchedule: rawSchedObj,
-              weeklySchedule: weeklySched,
+              dutySchedule: assignedDutySchedule ? rawSchedObj : undefined,
+              weeklySchedule: assignedDutySchedule || undefined,
+              assignedDutySchedule,
               maxPatientsPerDay: maxPatients,
               slotIntervalMinutes: slotInterval,
               status: d.status || "Active",
+              yearsOfExperience: publicProfile ? publicProfile.yearsOfExperience : null,
+              subspecialty: publicProfile ? publicProfile.subspecialty : null,
+              education: publicProfile ? publicProfile.education : null,
+              certifications: publicProfile ? publicProfile.certifications : null,
+              affiliations: publicProfile ? publicProfile.affiliations : null,
+              isInDemand: inDemandDoctorIds.has(resolvedDocId),
             };
           });
 
@@ -1913,7 +2392,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
         }
 
         const status = data?.attributes?.status || data?.status;
-        if (status === "succeeded") {
+        const fulfillmentRejected = Boolean(data?.fulfillment && data.fulfillment.fulfilled === false);
+        if (!vErr && status === "succeeded" && !fulfillmentRejected) {
           const payments = data?.attributes?.payments || [];
           const primaryPayment = payments[0];
           const payId = primaryPayment?.id || data?.attributes?.latest_payment_id || intentId;
@@ -1988,9 +2468,14 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
             });
             setRealtimeRefreshTick((t) => t + 1);
           }
+          window.dispatchEvent(new CustomEvent("dermai_appointments_updated"));
+          window.dispatchEvent(new CustomEvent("dermai_notifications_updated"));
         } else {
           const failureReason =
+            data?.fulfillment?.message ||
+            data?.fulfillment?.error ||
             data?.error ||
+            (vErr ? "Unable to verify payment status with the server. Please refresh or check your appointments." : null) ||
             (status === "cancelled"
               ? "Payment was cancelled on the checkout page."
               : `Payment status: ${status || "pending verification"}.`);
@@ -2258,9 +2743,12 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // Appointment Submission to Supabase & local cache
+  // Appointment Submission — acquires an authoritative server-side slot hold before checkout
   const handleSubmitAppointment = async (e?: FormEvent) => {
     if (e) e.preventDefault();
+    if (submitInFlightRef.current || submitting) {
+      return;
+    }
     setSubmitError(null);
 
     if (!validateStep(1) || !validateStep(2) || !selectedClinic) {
@@ -2296,9 +2784,14 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       return;
     }
 
-    if (decision.action === "open_demo_checkout") {
-      setSubmitting(true);
-      try {
+    if (decision.action !== "open_demo_checkout") {
+      setSubmitError("Online payment checkout is required to reserve this consultation slot.");
+      return;
+    }
+
+    submitInFlightRef.current = true;
+    setSubmitting(true);
+    try {
         const isValidUuid = (val?: string | null): boolean =>
           Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(val).trim()));
 
@@ -2477,32 +2970,26 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
             setSubmitError(null);
             setSubmitting(false);
             return;
+          } else if (
+            !holdRes.success &&
+            (holdRes.code === "ERR_OUTSIDE_DOCTOR_SCHEDULE" ||
+              holdRes.message?.includes("ERR_OUTSIDE_DOCTOR_SCHEDULE") ||
+              holdRes.message?.includes("no longer within their available duty hours"))
+          ) {
+            setSelectedTime("");
+            window.dispatchEvent(new CustomEvent("dermai_doctors_updated"));
+            setSubmitError(
+              holdRes.message ||
+                "This doctor's duty schedule was recently updated and the selected consultation slot is no longer within their available duty hours. Please select another available time."
+            );
+            return;
           } else {
-            const fallbackRes = await executeAppointmentCreation();
-            if (fallbackRes.success && fallbackRes.appointmentId) {
-              holdApptId = fallbackRes.appointmentId;
-              const rec = heldSlotTrackerRef.current.record({
-                appointmentId: fallbackRes.appointmentId,
-                clinicId: String(selectedClinic.id),
-                date: selectedDate,
-                doctorId: holdDoctorId,
-                slotTime: requestedSlotTime,
-              });
-              setMyActiveHold(rec);
-            } else {
-              const rawFailure = fallbackRes.error || holdRes.message || "Unable to reserve this consultation slot. Please choose another available slot.";
-              const isSlotTaken = rawFailure.toLowerCase().includes("reserved") || rawFailure.toLowerCase().includes("booked") || rawFailure.toLowerCase().includes("exclusive_doctor_slot") || rawFailure.toLowerCase().includes("err_slot_unavailable");
-              if (isSlotTaken) {
-                setSelectedTime("");
-                setSubmitError(null);
-              } else {
-                const slotRange = selectedSlot?.timeRange || (selectedTime ? formatTime12h(selectedTime) : "selected");
-                const failureMsg = formatUserFriendlyBookingError(rawFailure, slotRange);
-                setSubmitError(failureMsg);
-              }
-              setSubmitting(false);
-              return;
-            }
+            const rawFailure =
+              holdRes.message ||
+              "Unable to reserve this consultation slot. Please try again or choose another available slot.";
+            const slotRange = selectedSlot?.timeRange || (selectedTime ? formatTime12h(selectedTime) : "selected");
+            setSubmitError(formatUserFriendlyBookingError(rawFailure, slotRange));
+            return;
           }
         }
 
@@ -2521,793 +3008,17 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       } catch (err: any) {
         setSubmitError(err?.message || "Failed to reserve appointment slot. Please try again.");
       } finally {
+        submitInFlightRef.current = false;
         setSubmitting(false);
       }
-      return;
-    }
-
-    await executeAppointmentCreation();
-  };
-
-  // Execute actual appointment creation and persist to Supabase & local cache
-  const executeAppointmentCreation = async (paymentData?: {
-    reference: string;
-    amount: number;
-    method: "gcash" | "maya";
-    mobileNumber?: string;
-    payerName?: string;
-  }): Promise<{ success: boolean; appointmentId?: string; error?: string }> => {
-    if (!selectedClinic) {
-      const err = "No clinic selected. Please choose a clinic first.";
-      setSubmitError(err);
-      return { success: false, error: err };
-    }
-
-    let activeUserId = user?.id;
-    if (!activeUserId) {
-      try {
-        const { data: sess } = await supabase.auth.getSession();
-        activeUserId = sess.session?.user?.id;
-      } catch { }
-    }
-
-    if (!activeUserId) {
-      const err = "You must be logged in to book an appointment. Redirecting to login...";
-      setSubmitError(err);
-      setTimeout(() => {
-        navigate("/login", { state: { from: window.location.pathname + window.location.search } });
-      }, 1200);
-      return { success: false, error: err };
-    }
-
-    if (!selectedScanId) {
-      const err = "Please select a completed AI skin scan for this appointment.";
-      setSubmitError(err);
-      return { success: false, error: err };
-    }
-
-    setSubmitting(true);
-    try {
-      let scanIdToSave: string | null = null;
-      let photoPath: string | null = null;
-      let conditionLabel = selectedScan?.conditionName || "Skin Assessment";
-      let confNum: number | null = selectedScan?.confidence ? Number(selectedScan.confidence) : null;
-      let condId: string | null = selectedScan?.conditionId || null;
-      let qAnswers: any = selectedScan?.questionnaireAnswers || null;
-
-      try {
-        const { data: verifiedScan } = await supabase
-          .from("ai_scan_result")
-          .select(`
-            analysis_id,
-            confidence_score,
-            body_part,
-            scanned_at,
-            photo_url,
-            condition_id,
-            questionnaire_answers,
-            user_id,
-            status,
-            skin_condition:condition_id (
-              name,
-              local_name
-            )
-          `)
-          .eq("analysis_id", selectedScanId)
-          .eq("user_id", activeUserId)
-          .maybeSingle();
-
-        if (verifiedScan) {
-          scanIdToSave = verifiedScan.analysis_id;
-          photoPath = verifiedScan.photo_url || selectedScan?.photoUrl || null;
-          const verifiedCondObj = Array.isArray(verifiedScan.skin_condition)
-            ? verifiedScan.skin_condition[0]
-            : verifiedScan.skin_condition;
-          conditionLabel = verifiedCondObj?.name || selectedScan?.conditionName || "Skin Assessment";
-          confNum = verifiedScan.confidence_score !== undefined && verifiedScan.confidence_score !== null
-            ? Number(verifiedScan.confidence_score)
-            : confNum;
-          condId = verifiedScan.condition_id || condId;
-          qAnswers = verifiedScan.questionnaire_answers || qAnswers;
-        } else if (selectedScan) {
-          scanIdToSave = selectedScan.id;
-          photoPath = selectedScan.photoUrl || null;
-          conditionLabel = selectedScan.conditionName || "Skin Assessment";
-          confNum = selectedScan.confidence ? Number(selectedScan.confidence) : null;
-          condId = selectedScan.conditionId || null;
-          qAnswers = selectedScan.questionnaireAnswers || null;
-        }
-      } catch (scanErr) {
-        console.warn("[AppointmentPage] Scan resolution note:", scanErr);
-        if (selectedScan) {
-          scanIdToSave = selectedScan.id;
-          photoPath = selectedScan.photoUrl || null;
-          conditionLabel = selectedScan.conditionName || "Skin Assessment";
-        }
-      }
-
-      if (!scanIdToSave) {
-        const err = "The selected AI skin scan is invalid or does not belong to your account.";
-        setSubmitError(err);
-        setSubmitting(false);
-        return { success: false, error: err };
-      }
-
-      // 2. Prepare appointment payload with valid UUID clinic ID
-      const targetClinicId = String(selectedClinic.id);
-      const targetSlotTime = heldSlotTrackerRef.current.get()?.slotTime || normalizeSlotTime(selectedTime);
-      if (!targetSlotTime) {
-        const err = "Please select an available consultation time slot.";
-        setSubmitError(err);
-        setSubmitting(false);
-        return { success: false, error: err };
-      }
-      const scheduledDateTimeIso = `${selectedDate}T${targetSlotTime}:00+08:00`;
-
-      const isValidUuid = (val?: string | null): boolean =>
-        Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(val).trim()));
-
-      let assignedDocId: string | undefined = undefined;
-      if (isValidUuid(activeDutyDoctor?.id)) {
-        assignedDocId = activeDutyDoctor!.id;
-      }
-
-      // If activeDutyDoctor.id is temporary (e.g. doc-local-123) or not a UUID, attempt to resolve real Supabase UUID
-      if (!assignedDocId && activeDutyDoctor?.name) {
-        try {
-          const cleanName = activeDutyDoctor.name.replace(/^Dr\.?\s*/i, "").trim();
-          let { data: dbDoc } = await supabase
-            .from("clinic_doctor")
-            .select("doctor_id")
-            .eq("clinic_id", targetClinicId)
-            .ilike("doctor_name", `%${cleanName}%`)
-            .maybeSingle();
-
-          if (!dbDoc?.doctor_id) {
-            const { data: anyDoc } = await supabase
-              .from("clinic_doctor")
-              .select("doctor_id")
-              .ilike("doctor_name", `%${cleanName}%`)
-              .maybeSingle();
-            dbDoc = anyDoc;
-          }
-
-          if (dbDoc?.doctor_id && isValidUuid(dbDoc.doctor_id)) {
-            assignedDocId = dbDoc.doctor_id;
-          }
-        } catch { }
-      }
-
-      // Fallback: check selectedDoctorId if valid UUID
-      if (!assignedDocId && isValidUuid(selectedDoctorId)) {
-        assignedDocId = selectedDoctorId;
-      }
-
-      // Validate clinic operating days
-      if (
-        selectedClinic?.operatingDays &&
-        !isClinicOpenOnDay(
-          dayOfWeekForSelectedDate,
-          selectedClinic.operatingDays
-        )
-      ) {
-        const err = `The clinic is closed on ${dayOfWeekForSelectedDate}s (${selectedClinic.name} operating days: ${selectedClinic.operatingDays}). Please select another date.`;
-        setSubmitError(err);
-        setSubmitting(false);
-        return { success: false, error: err };
-      }
-
-      const clinicSchedule = {
-        openTime: selectedClinic?.openTime,
-        closeTime: selectedClinic?.closeTime,
-        operatingDays: selectedClinic?.operatingDays,
-      };
-
-      // Validate that doctor is scheduled to work on this weekday and respects clinic operating hours
-      const targetDay = normalizeDayName(dayOfWeekForSelectedDate);
-      const docSchedule =
-        activeDutyDoctor?.weeklySchedule ||
-        (activeDutyDoctor ? parseDoctorSchedule(activeDutyDoctor.dutySchedule, activeDutyDoctor.dutyDays) : null);
-      const doctorShifts = docSchedule?.weeklyShifts[targetDay] || [];
-
-      if (activeDutyDoctor) {
-        if (!isDoctorOnDutyOnDay(activeDutyDoctor, dayOfWeekForSelectedDate, clinicSchedule)) {
-          const err = `${formatCleanDoctorTitle(activeDutyDoctor.name)} is not available or scheduled to work on ${dayOfWeekForSelectedDate}.`;
-          setSubmitError(err);
-          setSubmitting(false);
-          return { success: false, error: err };
-        }
-      }
-
-      const reqStartM = timeToMinutes(targetSlotTime);
-      const matchedShift = doctorShifts.find((s) => {
-        const sStart = timeToMinutes(s.startTime);
-        const sEnd = timeToMinutes(s.endTime);
-        return reqStartM >= sStart && reqStartM < sEnd;
-      });
-
-      if (activeDutyDoctor && doctorShifts.length > 0 && !matchedShift) {
-        const err = `The selected time (${formatTime12h(targetSlotTime)}) is outside ${formatCleanDoctorTitle(activeDutyDoctor.name)}'s scheduled shifts on ${dayOfWeekForSelectedDate}. Please choose a valid slot.`;
-        setSubmitError(err);
-        setSubmitting(false);
-        return { success: false, error: err };
-      }
-
-      const clinicDefaults = {
-        defaultSlotIntervalMinutes: selectedClinic?.slotIntervalMinutes || 30,
-        openTime: selectedClinic?.openTime,
-        closeTime: selectedClinic?.closeTime,
-        operatingDays: selectedClinic?.operatingDays,
-      };
-
-      const effectiveSettings = matchedShift
-        ? getEffectiveShiftSettings(matchedShift, docSchedule, clinicDefaults)
-        : {
-          interval: activeDutyDoctor?.slotIntervalMinutes || selectedClinic?.slotIntervalMinutes || 30,
-          effectiveCapacity: 999,
-          intervalSource: "clinic" as const,
-          capacitySource: "clinic" as const,
-          possibleSlots: 999,
-          capacity: 999,
-        };
-
-      // Strict validation against clinic operating hours
-      if (selectedClinic?.openTime && selectedClinic?.closeTime) {
-        const clinicOpenM = timeToMinutes(selectedClinic.openTime);
-        const clinicCloseM = timeToMinutes(selectedClinic.closeTime);
-        const interval = effectiveSettings.interval;
-        if (reqStartM < clinicOpenM || reqStartM + interval > clinicCloseM) {
-          const err = `The selected appointment time (${formatTime12h(targetSlotTime)}) is outside the clinic's operating hours (${formatTime12h(selectedClinic.openTime)} – ${formatTime12h(selectedClinic.closeTime)}).`;
-          setSubmitError(err);
-          setSubmitting(false);
-          return { success: false, error: err };
-        }
-      }
-
-      if (matchedShift) {
-        const shiftStartM = timeToMinutes(matchedShift.startTime);
-        const shiftEndM = timeToMinutes(matchedShift.endTime);
-
-        if (reqStartM + effectiveSettings.interval > shiftEndM) {
-          const err = `The selected consultation slot (${formatTime12h(targetSlotTime)}) exceeds the shift end time (${formatTime12h(matchedShift.endTime)}). Please choose a valid slot.`;
-          setSubmitError(err);
-          setSubmitting(false);
-          return { success: false, error: err };
-        }
-
-        // Validate interval alignment
-        if ((reqStartM - shiftStartM) % effectiveSettings.interval !== 0) {
-          const err = `The selected appointment time does not match the configured ${effectiveSettings.interval}-minute interval.`;
-          setSubmitError(err);
-          setSubmitting(false);
-          return { success: false, error: err };
-        }
-
-        // Validate breaks
-        if (Array.isArray(matchedShift.breaks)) {
-          for (const brk of matchedShift.breaks) {
-            const bStart = timeToMinutes(brk.startTime);
-            const bEnd = timeToMinutes(brk.endTime);
-            if (reqStartM < bEnd && reqStartM + effectiveSettings.interval > bStart) {
-              const err = `The selected consultation slot overlaps with a scheduled break (${formatTime12h(brk.startTime)} – ${formatTime12h(brk.endTime)}).`;
-              setSubmitError(err);
-              setSubmitting(false);
-              return { success: false, error: err };
-            }
-          }
-        }
-      }
-
-      // Validate not past if appointment date is today
-      const nowCheck = new Date();
-      const todayIsoStr = `${nowCheck.getFullYear()}-${String(nowCheck.getMonth() + 1).padStart(2, "0")}-${String(nowCheck.getDate()).padStart(2, "0")}`;
-      if (selectedDate === todayIsoStr && reqStartM <= nowCheck.getHours() * 60 + nowCheck.getMinutes()) {
-        const err = `The selected consultation slot (${formatTime12h(targetSlotTime)}) has already passed today.`;
-        setSubmitError(err);
-        setSubmitting(false);
-        return { success: false, error: err };
-      }
-
-      // Enforce doctor shift capacity and exclusive slot reservation directly against Supabase
-      try {
-        let capQuery = supabase
-          .from("patient_appointment")
-          .select("appointment_id, time, batch_time, date, status, assigned_doctor_id, payment_status, payment_hold_expires_at")
-          .gte("date", `${selectedDate}T00:00:00+08:00`)
-          .lte("date", `${selectedDate}T23:59:59+08:00`)
-          .neq("status", "cancelled")
-          .neq("status", "rejected");
-
-        if (assignedDocId) {
-          capQuery = capQuery.eq("assigned_doctor_id", assignedDocId);
-        } else {
-          capQuery = capQuery.eq("clinic_id", targetClinicId);
-        }
-
-        const { data: dbDayAppts } = await capQuery;
-        const activeDayBookings = (dbDayAppts || []).filter((b: any) => {
-          const st = String(b.status || "").toLowerCase().trim();
-          if (st === "cancelled" || st === "rejected" || st === "declined") return false;
-          // Filter out expired, cancelled, or timed-out temporary holds
-          const paySt = String(b.payment_status || "").toLowerCase().trim();
-          if (paySt === "cancelled" || paySt === "expired" || paySt === "failed") return false;
-          if (paySt === "pending_hold" && b.payment_hold_expires_at && new Date(b.payment_hold_expires_at) <= new Date()) {
-            return false;
-          }
-          // Multi-doctor isolation: only count appointments assigned to this doctor
-          if (assignedDocId && b.assigned_doctor_id && String(b.assigned_doctor_id) !== String(assignedDocId)) {
-            return false;
-          }
-          return true;
-        });
-
-        // Enforce shift-specific capacity
-        if (matchedShift) {
-          const shiftStartM = timeToMinutes(matchedShift.startTime);
-          const shiftEndM = timeToMinutes(matchedShift.endTime);
-          const activeShiftBookings = activeDayBookings.filter((b: any) => {
-            const bTime = (b.time || b.batch_time || "").slice(0, 5);
-            const bM = timeToMinutes(bTime);
-            return bM >= shiftStartM && bM < shiftEndM;
-          });
-
-          if (activeShiftBookings.length >= effectiveSettings.effectiveCapacity) {
-            const err = `${formatCleanDoctorTitle(activeDutyDoctor?.name) || "The attending doctor"} has no remaining available slots for this ${matchedShift.label} shift. Please select another shift or date.`;
-            setSubmitError(err);
-            setSubmitting(false);
-            return { success: false, error: err };
-          }
-        }
-
-        // Check if this specific slot is already occupied for this doctor
-        const isSlotTaken = activeDayBookings.some((b: any) => {
-          if (assignedDocId && b.assigned_doctor_id && String(b.assigned_doctor_id) !== String(assignedDocId)) {
-            return false;
-          }
-          const bTime = (b.time || b.batch_time || "").slice(0, 5);
-          if (bTime === targetSlotTime) return true;
-          if (b.date) {
-            const d = new Date(b.date);
-            if (!isNaN(d.getTime())) {
-              const timeParts = new Intl.DateTimeFormat("en-GB", {
-                timeZone: "Asia/Manila",
-                hour: "2-digit",
-                minute: "2-digit",
-                hour12: false,
-              }).format(d);
-              if (timeParts === targetSlotTime) return true;
-            }
-          }
-          return false;
-        });
-
-        if (isSlotTaken) {
-          availabilityTrackerRef.current.applyEvent({
-            date: selectedDate,
-            slotTime: targetSlotTime,
-            doctorId: assignedDocId,
-            changeType: "hold_acquired",
-          });
-          setExistingBookings(availabilityTrackerRef.current.visible());
-          setRealtimeRefreshTick((t) => t + 1);
-          setSelectedTime("");
-          setSubmitError(null);
-          setSubmitting(false);
-          return { success: false };
-        }
-      } catch (capErr) {
-        console.warn("[AppointmentPage] Capacity pre-check warning:", capErr);
-      }
-
-      // Compute safe daily queue number scoped to this doctor and calendar date (Asia/Manila)
-      let assignedQueueNum = 1;
-      try {
-        const { data: qData, error: qErr } = await supabase.rpc("get_next_queue_number", {
-          p_clinic_id: targetClinicId,
-          p_doctor_id: assignedDocId || null,
-          p_date: scheduledDateTimeIso,
-        });
-        if (!qErr && typeof qData === "number" && qData > 0) {
-          assignedQueueNum = qData;
-        } else {
-          // Fallback query directly from patient_appointment table
-          const { data: dayAppts } = await supabase
-            .from("patient_appointment")
-            .select("queue_number, date, assigned_doctor_id, status")
-            .eq("clinic_id", targetClinicId);
-          assignedQueueNum = computeNextQueueNumber(dayAppts || existingBookings, assignedDocId, selectedDate);
-        }
-      } catch {
-        assignedQueueNum = computeNextQueueNumber(existingBookings, assignedDocId, selectedDate);
-      }
-
-      const payerName = paymentData?.payerName || patientName.trim() || user?.user_metadata?.full_name || "Patient";
-      const payerContact = paymentData?.mobileNumber || patientContact.trim() || "";
-      const feeAmount = paymentData?.amount !== undefined ? paymentData.amount : Number(selectedClinic.consultationFee || 0);
-
-      let initialClinicNote: string | null = null;
-      const docDispName = activeDutyDoctor?.name
-        ? formatCleanDoctorTitle(activeDutyDoctor.name)
-        : null;
-
-      if (paymentData) {
-        const payMethodLabel = (paymentData.method === "maya" || (paymentData.method as string) === "paymaya") ? "Maya" : "GCash";
-        const paySummary = `Paid Online (${payMethodLabel} Ref: ${paymentData.reference})`;
-        initialClinicNote = docDispName
-          ? `Assigned to ${docDispName} for pre-consultation review. | ${paySummary}`
-          : `Unassigned consultation request. | ${paySummary}`;
-      } else {
-        initialClinicNote = docDispName
-          ? `Assigned to ${docDispName} for pre-consultation review.`
-          : null;
-      }
-
-      const apptPayload: Record<string, any> = {
-        user_id: activeUserId,
-        clinic_id: targetClinicId,
-        date: scheduledDateTimeIso,
-        time: `${targetSlotTime}:00`,
-        status: "pending",
-        patient_name: payerName,
-        patient_email: (demoCheckoutData?.payerEmail || patientEmail).trim() || user?.email || null,
-        patient_contact: payerContact || null,
-        patient_address: (demoCheckoutData?.payerAddress || patientAddress).trim() || null,
-        patient_gender: patientGender || null,
-        patient_birthdate: patientBirthdate || null,
-        emergency_contact_name: emergencyContactName.trim() || null,
-        emergency_contact_phone: emergencyContactPhone.trim() || null,
-        emergency_contact_relationship: emergencyRelationship.trim() || null,
-        questionnaire_answers: qAnswers || questionnaireData || null,
-        notes: sanitizePatientSymptoms(notes),
-        clinic_note: initialClinicNote,
-        primary_scan_id: scanIdToSave,
-        skin_photo_url: photoPath,
-        ai_condition_name: conditionLabel,
-        ai_confidence: confNum,
-        condition_id: condId,
-        assigned_doctor_id: (assignedDocId && isValidUuid(assignedDocId)) ? assignedDocId : null,
-        doctor_status: "pending-review",
-        schedule_sent_to_doctor: true,
-        queue_number: assignedQueueNum,
-        batch_time: targetSlotTime,
-        check_in_status: "scheduled",
-      };
-
-      if (paymentData) {
-        apptPayload.payment_status = "paid";
-        apptPayload.payment_reference = paymentData.reference;
-        apptPayload.payment_amount = feeAmount;
-        apptPayload.paid_at = new Date().toISOString();
-      } else {
-        apptPayload.payment_status = "pending_hold";
-        apptPayload.payment_hold_expires_at = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-        apptPayload.payment_amount = feeAmount;
-      }
-
-      // 3. Insert appointment request into Supabase with resilient dynamic schema stripping loop
-      let insertedApptId: string | null = null;
-      const currentPayload: Record<string, any> = { ...apptPayload };
-      let lastInsertError: any = null;
-
-      for (let attempt = 0; attempt < 8; attempt++) {
-        const { data: insertedData, error: insertError } = await supabase
-          .from("patient_appointment")
-          .insert(currentPayload)
-          .select("appointment_id, queue_number")
-          .maybeSingle();
-
-        if (!insertError) {
-          if (insertedData?.appointment_id) {
-            insertedApptId = String(insertedData.appointment_id);
-          }
-          if (insertedData?.queue_number) {
-            assignedQueueNum = Number(insertedData.queue_number);
-          }
-          lastInsertError = null;
-          break;
-        }
-
-        lastInsertError = insertError;
-
-        // Handle duplicate booking error gracefully
-        if (
-          classifyHoldFailure(insertError.code, insertError.message) === "slot_conflict" ||
-          insertError.message.includes("duplicate")
-        ) {
-          availabilityTrackerRef.current.applyEvent({
-            date: selectedDate,
-            slotTime: targetSlotTime,
-            doctorId: assignedDocId,
-            changeType: "hold_acquired",
-          });
-          setExistingBookings(availabilityTrackerRef.current.visible());
-          setRealtimeRefreshTick((t) => t + 1);
-          setSelectedTime("");
-          setSubmitError(null);
-          setSubmitting(false);
-          return { success: false };
-        }
-
-        // Dynamic Foreign Key Protection: If doctor or scan reference fails in remote schema, strip and retry
-        if (insertError.message.includes("violates foreign key constraint")) {
-          if (insertError.message.includes("assigned_doctor_id") && currentPayload.assigned_doctor_id !== null) {
-            console.warn("[AppointmentPage] Assigned doctor foreign key mismatch, falling back to unassigned clinic appointment...");
-            currentPayload.assigned_doctor_id = null;
-            continue;
-          }
-          if (insertError.message.includes("primary_scan_id") && currentPayload.primary_scan_id !== undefined) {
-            console.warn("[AppointmentPage] Primary scan foreign key mismatch, stripping primary_scan_id...");
-            delete currentPayload.primary_scan_id;
-            continue;
-          }
-          if (insertError.message.includes("condition_id") && currentPayload.condition_id !== undefined) {
-            console.warn("[AppointmentPage] Condition foreign key mismatch, stripping condition_id...");
-            delete currentPayload.condition_id;
-            continue;
-          }
-        }
-
-        // Dynamic Doctor Schedule Interval Protection: Surface clean actionable error if doctor schedule interval is unconfigured
-        if (
-          insertError.message.includes("ERR_SCHEDULE_CONFIG") ||
-          insertError.message.includes("duty schedule") ||
-          insertError.message.includes("appointment interval")
-        ) {
-          const docName = activeDutyDoctor?.name ? formatCleanDoctorTitle(activeDutyDoctor.name) : "This doctor";
-          const err = `${docName}'s consultation schedule has not been configured with appointment intervals by the clinic. Please select another available doctor or contact the clinic.`;
-          setSubmitError(err);
-          setSubmitting(false);
-          return { success: false, error: err };
-        }
-
-        // Check constraint mismatch protection (e.g. check_appointment_payment_status)
-        if (insertError.message.includes("check_appointment_payment_status") || insertError.message.includes("payment_status")) {
-          console.warn("[AppointmentPage] Database payment_status constraint mismatch, stripping hold payment fields...");
-          delete currentPayload.payment_status;
-          delete currentPayload.payment_hold_expires_at;
-          delete currentPayload.payment_amount;
-          continue;
-        }
-
-        // Schema cache missing column error (PGRST204) — extract column and strip from retry
-        const missingColMatch = insertError.message.match(/Could not find the '([^']+)' column/i);
-        if (missingColMatch && missingColMatch[1]) {
-          const badCol = missingColMatch[1];
-          console.warn(`[AppointmentPage] Unknown schema column '${badCol}', stripping and retrying insert...`);
-          delete currentPayload[badCol];
-          continue;
-        }
-
-        // Known optional columns fallback check
-        const candidateCols = [
-          "paid_at",
-          "payment_amount",
-          "payment_reference",
-          "payment_status",
-          "payment_hold_expires_at",
-          "is_walk_in",
-          "primary_scan_id",
-          "condition_id",
-          "assigned_doctor_id",
-          "check_in_status",
-          "batch_time",
-          "emergency_contact_name",
-          "emergency_contact_phone",
-          "emergency_contact_relationship",
-        ];
-        let strippedCandidate = false;
-        for (const col of candidateCols) {
-          if (insertError.message.includes(col) && currentPayload[col] !== undefined) {
-            delete currentPayload[col];
-            strippedCandidate = true;
-          }
-        }
-        if (strippedCandidate) {
-          continue;
-        }
-
-        // Unrecoverable database error
-        break;
-      }
-
-      if (lastInsertError) {
-        console.warn("[AppointmentPage] Database insert fallback note:", lastInsertError.message);
-        if (!insertedApptId) {
-          setSubmitError(lastInsertError.message || "Failed to reserve appointment slot.");
-        }
-      }
-
-      // Log payment transaction into user_payment ledger table if paid online
-      if (paymentData && activeUserId) {
-        try {
-          await supabase.from("user_payment").insert({
-            user_id: activeUserId,
-            amount: feeAmount,
-            method: (paymentData.method === "maya" || (paymentData.method as string) === "paymaya") ? "Maya" : "GCash",
-            status: "success",
-            reference_number: paymentData.reference,
-            paymongo_payment_id: paymentData.reference,
-            payment_date: new Date().toISOString(),
-          });
-        } catch (payLogErr) {
-          console.warn("[AppointmentPage] user_payment ledger logging note:", payLogErr);
-        }
-      }
-
-      // Concurrency collision protection: Verify that this booking was first in time
-      if (insertedApptId && assignedDocId) {
-        try {
-          const { data: collisionCheck } = await supabase
-            .from("patient_appointment")
-            .select("appointment_id, created_at, queue_number")
-            .eq("assigned_doctor_id", assignedDocId)
-            .gte("date", `${selectedDate}T00:00:00+08:00`)
-            .lte("date", `${selectedDate}T23:59:59+08:00`)
-            .or(`time.eq.${targetSlotTime}:00,batch_time.eq.${targetSlotTime}`)
-            .neq("status", "cancelled")
-            .neq("status", "rejected")
-            .order("created_at", { ascending: true });
-
-          if (collisionCheck && collisionCheck.length > 1 && String(collisionCheck[0].appointment_id) !== insertedApptId) {
-            // Concurrent race collision: another patient booked first, rollback this one
-            await supabase.from("patient_appointment").delete().eq("appointment_id", insertedApptId);
-            setExistingBookings((prev) => [
-              ...prev,
-              {
-                date: selectedDate,
-                time: targetSlotTime,
-                batch_time: targetSlotTime,
-                assigned_doctor_id: assignedDocId,
-                clinic_id: targetClinicId,
-                status: "pending",
-                doctor_status: "approved",
-                payment_status: "pending_hold",
-                occupancy_type: "reserved",
-              },
-            ]);
-            setSelectedTime("");
-            setSubmitError(null);
-            setSubmitting(false);
-            return { success: false };
-          }
-        } catch (colErr) {
-          console.warn("[AppointmentPage] Concurrency check warning:", colErr);
-        }
-      }
-
-      // 4. Save to local cache & notify listeners
-      try {
-        const newLocalAppt = {
-          id: insertedApptId,
-          clinicId: targetClinicId,
-          clinicName: selectedClinic.name || "Skin Clinic",
-          patientName: payerName,
-          patientEmail: (demoCheckoutData?.payerEmail || patientEmail).trim() || user?.email || "",
-          patientContact: payerContact,
-          patientAddress: (demoCheckoutData?.payerAddress || patientAddress).trim() || "",
-          patientGender: patientGender || "",
-          patientBirthdate: patientBirthdate || "",
-          emergencyContactName: emergencyContactName.trim() || "",
-          emergencyContactPhone: emergencyContactPhone.trim() || "",
-          emergencyRelationship: emergencyRelationship.trim() || "",
-          date: formattedPreviewDate || selectedDate,
-          time: formattedPreviewTime || selectedTime,
-          status: "pending",
-          queueNumber: assignedQueueNum,
-          primaryScanId: scanIdToSave || undefined,
-          conditionId: condId || undefined,
-          notes: sanitizePatientSymptoms(notes) || "",
-          clinicNote: initialClinicNote || undefined,
-          skinPhotoUrl: photoPath,
-          aiConditionName: conditionLabel,
-          aiConfidence: confNum,
-          assignedDoctorId: (assignedDocId && isValidUuid(assignedDocId)) ? assignedDocId : activeDutyDoctor?.id,
-          assignedDoctorName: activeDutyDoctor?.name || undefined,
-          assignedDoctorPhoto: getDoctorPhoto(activeDutyDoctor) || undefined,
-          assignedDoctorSpecialization: activeDutyDoctor?.specialization || undefined,
-          doctorStatus: "pending-review",
-          scheduleSentToDoctor: true,
-          paymentStatus: paymentData ? "paid" : "unpaid",
-          paymentAmount: paymentData ? feeAmount : undefined,
-          paymentReference: paymentData?.reference || undefined,
-          paidAt: paymentData ? new Date().toISOString() : undefined,
-          createdAt: new Date().toISOString(),
-        };
-        const existing = localStorage.getItem("dermai_clinic_appointments");
-        const list = existing ? JSON.parse(existing) : [];
-        if (insertedApptId && Array.isArray(list)) {
-          list.unshift(newLocalAppt);
-          localStorage.setItem("dermai_clinic_appointments", JSON.stringify(list));
-        }
-        if (activeUserId) {
-          createPatientNotification({
-            userId: activeUserId,
-            type: "appointment-scheduled",
-            subtype: paymentData ? "confirmed" : "requested",
-            title: paymentData ? "Payment Received & Appointment Booked" : "Appointment Requested",
-            body: paymentData
-              ? `Your payment of ₱${feeAmount.toLocaleString()} for ${selectedClinic?.name || "the clinic"} on ${formattedPreviewDate} at ${formattedPreviewTime} was successful.`
-              : `Your consultation request with ${selectedClinic?.name || "the clinic"} for ${selectedDate} at ${selectedTime} has been submitted.`,
-          });
-        }
-
-        if (targetClinicId && insertedApptId) {
-          createDoctorAppointmentNotification({
-            doctorId: (assignedDocId && isValidUuid(assignedDocId)) ? assignedDocId : activeDutyDoctor?.id,
-            clinicId: targetClinicId,
-            clinicName: selectedClinic?.name || "Clinic",
-            patientId: activeUserId || user?.id || "",
-            patientName: payerName || patientName.trim() || "Patient",
-            appointmentId: insertedApptId,
-            scheduledDate: formattedPreviewDate || selectedDate,
-            scheduledTime: formattedPreviewTime || selectedTime,
-            consultationType: conditionLabel || "Consultation",
-          }).catch((err) => {
-            console.warn("[AppointmentPage] Doctor notification trigger note:", err);
-          });
-        }
-        window.dispatchEvent(new CustomEvent("dermai_appointments_updated"));
-        window.dispatchEvent(new Event("appointmentCreated"));
-
-        logAuditEvent({
-          userId: user?.id,
-          role: "patient",
-          category: "Appointment",
-          action: "Appointment Booked",
-          target: `${selectedClinic?.name || "Clinic"} - ${selectedDate} ${selectedTime}`,
-          details: `${patientName.trim() || "Patient"} requested consultation at ${selectedClinic?.name || "Clinic"} on ${selectedDate} at ${selectedTime}.`,
-          performerName: patientName.trim() || user?.user_metadata?.full_name || "Patient",
-          metadata: {
-            clinicId: targetClinicId,
-            clinicName: selectedClinic?.name,
-            appointmentDate: selectedDate,
-            appointmentTime: selectedTime,
-            appointmentId: insertedApptId,
-          },
-        }).catch(() => { });
-      } catch { }
-
-      if (paymentData) {
-        setPaymentConfirmedDetails({
-          reference: paymentData.reference,
-          amount: feeAmount,
-          method: paymentData.method,
-          mobileNumber: payerContact,
-          patientName: payerName,
-          clinicName: selectedClinic?.name || "Skin Clinic",
-          doctorName: activeDutyDoctor?.name || "Assigned by Clinic upon Review",
-          date: formattedPreviewDate,
-          time: formattedPreviewTime,
-          conditionName: selectedScan?.conditionName || undefined,
-        });
-        setSubmitted(true);
-        try {
-          sessionStorage.removeItem("dermai_appointment_draft");
-          sessionStorage.removeItem("dermai_selected_clinic_id");
-          sessionStorage.removeItem("dermai_booking_return_clinic");
-          sessionStorage.removeItem("dermai_scan_booking_context");
-        } catch { }
-      }
-
-      if (!insertedApptId && lastInsertError) {
-        const err = lastInsertError.message || "Failed to save appointment reservation.";
-        setSubmitError(err);
-        return { success: false, error: err };
-      }
-
-      return { success: true, appointmentId: insertedApptId || undefined };
-    } catch (err: any) {
-      console.error("Submission error:", err);
-      const errStr = err?.message || "An unexpected error occurred during submission.";
-      setSubmitError(errStr);
-      return { success: false, error: errStr };
-    } finally {
-      setSubmitting(false);
-    }
   };
 
   // Online Payment Handler with PayMongo E-Wallets (GCash & Maya)
   const handleDemoSimulateSuccess = async () => {
+    if (demoSubmitInFlightRef.current || demoSimulating) {
+      return;
+    }
+    demoSubmitInFlightRef.current = true;
     setDemoSimulating(true);
     setSubmitError(null);
     setDemoCheckoutData((prev) => (prev ? { ...prev, errorMessage: undefined, outcome: "idle" } : null));
@@ -3331,6 +3042,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       const authErrMsg = "You must be logged in to book an appointment. Please sign in and try again.";
       setSubmitError(authErrMsg);
       setDemoCheckoutData((prev) => (prev ? { ...prev, outcome: "failed", errorMessage: authErrMsg } : null));
+      demoSubmitInFlightRef.current = false;
       setDemoSimulating(false);
       return;
     }
@@ -3503,51 +3215,12 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           } else if (!holdRes.success && classifyHoldFailure(holdRes.code, holdRes.message) === "schedule_config") {
             throw new Error(holdRes.message || "This doctor's consultation schedule has not been configured with appointment intervals by the clinic. Please select another available doctor or contact the clinic.");
           } else {
-            if (holdRes.message) creationFailureMessage = holdRes.message;
-            const fallbackRes = await executeAppointmentCreation();
-            if (fallbackRes.success && fallbackRes.appointmentId) {
-              insertedApptId = fallbackRes.appointmentId;
-              const rec = heldSlotTrackerRef.current.record({
-                appointmentId: fallbackRes.appointmentId,
-                clinicId: effectiveClinicId,
-                date: effectiveDate,
-                doctorId: effectiveDoctorId,
-                slotTime: effectiveSlotTime,
-              });
-              setMyActiveHold(rec);
-              creationFailureMessage = "";
-            } else if (fallbackRes.error) {
-              creationFailureMessage = fallbackRes.error;
-            }
+            creationFailureMessage =
+              holdRes.message ||
+              "Unable to reserve this consultation slot. Please try again or choose another available slot.";
           }
         } catch (holdErr: any) {
-          if (
-            holdErr?.message?.includes("reserved by another patient") ||
-            holdErr?.message?.includes("already reserved") ||
-            holdErr?.message?.includes("already booked") ||
-            holdErr?.message?.includes("ERR_SLOT_UNAVAILABLE") ||
-            holdErr?.message?.includes("ERR_DUPLICATE_SLOT") ||
-            holdErr?.message?.includes("ERR_SCHEDULE_CONFIG") ||
-            holdErr?.message?.includes("ERR_OUTSIDE_DOCTOR_SCHEDULE") ||
-            holdErr?.message?.includes("no longer within their available duty hours")
-          ) {
-            throw holdErr;
-          }
-          console.warn("[AppointmentPage] acquireAppointmentSlotHold fallback note:", holdErr?.message);
-          const fallbackRes = await executeAppointmentCreation();
-          if (fallbackRes.success && fallbackRes.appointmentId) {
-            insertedApptId = fallbackRes.appointmentId;
-            heldSlotTrackerRef.current.record({
-              appointmentId: fallbackRes.appointmentId,
-              clinicId: effectiveClinicId,
-              date: effectiveDate,
-              doctorId: effectiveDoctorId,
-              slotTime: effectiveSlotTime,
-            });
-            creationFailureMessage = "";
-          } else if (fallbackRes.error) {
-            creationFailureMessage = fallbackRes.error;
-          }
+          throw holdErr;
         }
       }
 
@@ -3666,14 +3339,21 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                   return;
                 }
               } else if (status === "succeeded") {
-                // Auto fulfilled by verify
-                await supabase.functions.invoke("paymongo-payment", {
+                // Verify and atomically fulfill via server-side Edge Function before showing receipt
+                const { data: verifyData, error: verifyErr } = await supabase.functions.invoke("paymongo-payment", {
                   body: {
                     action: "verify_payment_intent",
                     paymentIntentId,
                     clientKey,
                   },
                 });
+                if (verifyErr || verifyData?.fulfillment?.fulfilled === false) {
+                  throw new Error(
+                    verifyData?.fulfillment?.message ||
+                      verifyData?.fulfillment?.error ||
+                      "Payment verification did not complete. Please check your appointments or try again."
+                  );
+                }
 
                 const completedHold = heldSlotTrackerRef.current.get();
                 heldSlotTrackerRef.current.clearOnPaymentSuccess(insertedApptId);
@@ -3701,10 +3381,11 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                   slotTime: completedHold?.slotTime || effectiveSlotTime,
                   type: "payment_completed",
                 });
+                window.dispatchEvent(new CustomEvent("dermai_appointments_updated"));
+                window.dispatchEvent(new CustomEvent("dermai_notifications_updated"));
 
                 setSubmitted(true);
                 setShowDemoCheckoutModal(false);
-                setDemoSimulating(false);
                 return;
               }
             }
@@ -3810,6 +3491,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
         errorMessage: cleanErrMsg
       } : null);
     } finally {
+      demoSubmitInFlightRef.current = false;
       setDemoSimulating(false);
     }
   };
@@ -4719,148 +4401,389 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   {/* ════════ LEFT COLUMN: Attending Doctor Selection & Minimal Landscape Calendar (7 cols on lg/xl) ════════ */}
                   <div className="lg:col-span-7 xl:col-span-7 w-full min-w-0 space-y-3.5">
-                    {/* 1. Attending Doctor Selection Card */}
-                    <div className="bg-white rounded-3xl border border-gray-200/90 p-4 sm:p-5 shadow-xs space-y-3">
-                      <div className="flex items-center justify-between border-b border-gray-100 pb-2.5">
-                        <div>
+                    {/* 1. Attending Doctor Selection Card (Searchable Dropdown + Selected Doctor Summary) */}
+                    <div className="bg-white rounded-3xl border border-gray-200/90 p-4 sm:p-5 shadow-xs flex flex-col gap-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-gray-100 pb-2.5 min-h-[42px]">
+                        <div className="min-w-0">
                           <h4 className="text-xs sm:text-sm font-bold text-gray-900 flex items-center gap-1.5">
-                            <Stethoscope className="w-3.5 h-3.5 text-magenta-600" />
+                            <Stethoscope className="w-3.5 h-3.5 text-magenta-600 shrink-0" />
                             <span>Attending Dermatologist</span>
                           </h4>
-                          <p className="text-[10px] text-gray-400 mt-0.5">
-                            {clinicDoctors.length > 1
-                              ? `${clinicDoctors.length} Doctors available`
-                              : `Scheduled for ${formattedPreviewDate}`}
+                          <p className="text-[10px] text-gray-500 mt-0.5 truncate flex items-center gap-1.5">
+                            {loadingClinic || isDateAvailabilityPending ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin text-magenta-600 shrink-0" />
+                                <span className="truncate">
+                                  Updating availability for {formattedPreviewDate}...
+                                </span>
+                              </>
+                            ) : displayedEligibleDoctors.length > 0 ? (
+                              <span>
+                                {displayedEligibleDoctors.length} available doctor{displayedEligibleDoctors.length > 1 ? "s" : ""} for {formattedPreviewDate}
+                              </span>
+                            ) : (
+                              <span>No available doctors for {formattedPreviewDate}</span>
+                            )}
                           </p>
                         </div>
-                        {clinicDoctors.length > 1 && (
-                          <span className="text-[10px] font-bold text-magenta-700 bg-magenta-50 px-2 py-0.5 rounded-full border border-magenta-200/60">
-                            Select Doctor
+                        {selectedScanCondition && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-700 bg-slate-50 px-2.5 py-1 rounded-full border border-gray-200 max-w-full">
+                            <Info className="w-3 h-3 text-magenta-600 shrink-0" />
+                            <span className="truncate">Preliminary AI Scan: {selectedScanCondition}</span>
                           </span>
                         )}
                       </div>
 
-                      {clinicDoctors.length === 0 ? (
-                        <div className="p-3.5 rounded-2xl bg-slate-50 border border-dashed border-gray-200 text-center space-y-1 min-h-[76px] flex flex-col justify-center">
-                          <p className="text-xs font-bold text-gray-700">General Clinic Consultation</p>
-                          <p className="text-[11px] text-gray-400">
-                            No specific doctor is scheduled for this clinic. Your consultation will be attended by an on-duty clinic doctor.
-                          </p>
-                        </div>
-                      ) : (
-                        <div ref={doctorDropdownRef} className="relative w-full">
-                          {/* Compact Dropdown Trigger Button */}
-                          <button
-                            type="button"
-                            disabled={clinicDoctors.length <= 1}
-                            onClick={() => setIsDoctorDropdownOpen((prev) => !prev)}
-                            className={`w-full flex items-center justify-between p-3 sm:p-4 rounded-2xl border bg-white transition-all text-left ${isDoctorDropdownOpen
-                              ? "border-[#801336] ring-2 ring-[#801336]/10 shadow-xs"
-                              : clinicDoctors.length > 1
-                                ? "border-pink-200/90 hover:border-pink-300 hover:bg-pink-50/20 cursor-pointer shadow-2xs"
-                                : "border-pink-200/80 shadow-2xs cursor-default"
-                              }`}
-                          >
-                            {activeDutyDoctor ? (
-                              <div className="flex items-center gap-3 sm:gap-3.5 min-w-0 flex-1">
-                                <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full border-2 border-pink-300 p-0.5 shrink-0 flex items-center justify-center bg-white shadow-2xs">
-                                  <DoctorAvatar
-                                    doctorId={activeDutyDoctor.id}
-                                    doctor={activeDutyDoctor}
-                                    name={activeDutyDoctor.name}
-                                    className="w-full h-full rounded-full object-cover"
-                                  />
-                                </div>
-                                <div className="min-w-0 flex-1">
-                                  <span className="font-bold text-gray-900 text-sm sm:text-base block truncate">
-                                    {activeDutyDoctor.name}
-                                  </span>
-                                  <p className="text-[11px] sm:text-xs text-magenta-700 font-medium truncate mt-0.5">
-                                    {activeDoctorSpecializations.join(", ")}
-                                  </p>
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="flex items-center gap-3 sm:gap-3.5 min-w-0 flex-1 py-1">
-                                <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full border-2 border-dashed border-pink-300 p-0.5 shrink-0 flex items-center justify-center bg-pink-50/50 text-[#801336]">
-                                  <Stethoscope className="w-6 h-6" />
-                                </div>
-                                <div className="min-w-0 flex-1">
-                                  <span className="font-bold text-gray-800 text-sm sm:text-base block">
-                                    Select an attending doctor
-                                  </span>
-                                  <p className="text-[11px] text-gray-500 mt-0.5">
-                                    {clinicDoctors.length > 0
-                                      ? `${clinicDoctors.length} doctors available · Click to choose`
-                                      : "Click to choose an attending specialist"}
-                                  </p>
-                                </div>
-                              </div>
-                            )}
-
-                            {clinicDoctors.length > 1 && (
-                              <ChevronDown
-                                className={`w-4 h-4 text-gray-400 shrink-0 ml-3 transition-transform duration-200 ${isDoctorDropdownOpen ? "rotate-180 text-[#801336]" : ""
-                                  }`}
-                              />
-                            )}
-                          </button>
-
-                          {/* Dropdown Popover */}
-                          <AnimatePresence>
-                            {isDoctorDropdownOpen && clinicDoctors.length > 0 && (
-                              <motion.div
-                                initial={{ opacity: 0, y: -4 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -4 }}
-                                transition={{ duration: 0.12 }}
-                                className="absolute left-0 right-0 top-full mt-1.5 max-h-64 overflow-y-auto rounded-2xl border border-gray-100 bg-white shadow-2xl z-50 p-1.5 divide-y divide-gray-50"
+                      {/* Stable responsive body container prevents vertical calendar jumps across date/doctor transitions */}
+                      <div
+                        aria-busy={loadingClinic || isDateAvailabilityPending}
+                        className={`min-h-[224px] sm:min-h-[232px] flex flex-col justify-between gap-2.5 transition-opacity duration-150 ${
+                          useSettledViewDuringLoad ? "opacity-60 pointer-events-none select-none" : "opacity-100"
+                        }`}
+                      >
+                        {loadingClinic || (isDateAvailabilityPending && !hasSettledDoctorViewForClinic) ? (
+                          <div className="flex-1 p-4 rounded-2xl bg-slate-50 border border-gray-200/80 flex items-center justify-center gap-2 text-xs text-gray-500">
+                            <Loader2 className="w-4 h-4 animate-spin text-magenta-600 shrink-0" />
+                            <span>Checking doctor availability for {formattedPreviewDate}...</span>
+                          </div>
+                        ) : availabilityError ? (
+                          <div className="flex-1 p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                            <div className="flex items-start gap-2 text-xs text-amber-900">
+                              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                              <span>Unable to verify doctor availability for this date. Please retry.</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleRetryAvailability}
+                              disabled={loadingBookings}
+                              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer shrink-0 transition-colors"
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        ) : displayedEligibleDoctors.length === 0 ? (
+                          <div className="flex-1 p-4 rounded-2xl bg-slate-50 border border-dashed border-gray-200 text-center flex flex-col items-center justify-center space-y-1">
+                            <p className="text-xs font-bold text-gray-700">
+                              No doctors are available for this date.
+                            </p>
+                            <p className="text-[11px] text-gray-500 max-w-sm">
+                              Please choose another appointment date on the calendar below.
+                            </p>
+                          </div>
+                        ) : (
+                          <>
+                            {/* Slot 1: Doctor Selection Control (fixed consistent min-height; popover scrolls internally) */}
+                            <div ref={doctorDropdownRef} className="relative w-full">
+                              {/* Compact Closed Dropdown Trigger */}
+                              <button
+                                type="button"
+                                disabled={isDateAvailabilityPending}
+                                onClick={() => {
+                                  if (!isDateAvailabilityPending) {
+                                    setIsDoctorDropdownOpen((prev) => !prev);
+                                  }
+                                }}
+                                aria-expanded={isDoctorDropdownOpen}
+                                className={`w-full min-h-[76px] flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-2xl border bg-white transition-all text-left disabled:cursor-wait ${
+                                  isDoctorDropdownOpen
+                                    ? "border-[#801336] ring-2 ring-[#801336]/10 shadow-xs cursor-pointer"
+                                    : "border-pink-200/90 hover:border-pink-300 hover:bg-pink-50/20 shadow-2xs cursor-pointer"
+                                }`}
                               >
-                                {clinicDoctors.map((doc) => {
-                                  const isSelected = activeDutyDoctor?.id === doc.id;
-                                  const docSpecs = getDoctorSpecializations(doc);
-                                  const specsText = docSpecs.join(", ");
-
+                                {activeEligibleEntry ? (() => {
+                                  const { doc, recommendation } = activeEligibleEntry;
+                                  const specsText = getDoctorSpecializations(doc).join(", ");
                                   return (
-                                    <button
-                                      key={doc.id}
-                                      type="button"
-                                      onClick={() => handleDoctorSelect(doc)}
-                                      className={`w-full flex items-center justify-between p-2.5 rounded-xl transition-all text-left cursor-pointer ${isSelected
-                                        ? "bg-magenta-50/80 text-magenta-900 font-semibold"
-                                        : "hover:bg-gray-50 text-gray-800"
-                                        }`}
-                                    >
-                                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                                      <div className="w-11 h-11 rounded-full border-2 border-pink-300 p-0.5 shrink-0 flex items-center justify-center bg-white shadow-2xs">
                                         <DoctorAvatar
                                           doctorId={doc.id}
                                           doctor={doc}
                                           name={doc.name}
-                                          className="w-9 h-9 rounded-full border border-pink-200 shrink-0"
+                                          className="w-full h-full rounded-full object-cover"
                                         />
-                                        <div className="min-w-0 flex-1">
-                                          <p className="text-xs sm:text-sm font-bold text-gray-900 truncate">
-                                            {doc.name}
-                                          </p>
-                                          <p className="text-[11px] text-magenta-700 font-medium truncate mt-0.5">
-                                            {specsText}
-                                          </p>
-                                        </div>
                                       </div>
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span className="font-bold text-gray-900 text-xs sm:text-sm truncate">
+                                            {doc.name}
+                                          </span>
+                                          {recommendation.isRecommended && (
+                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-magenta-50 text-magenta-700 border border-magenta-200 shrink-0">
+                                              <Sparkles className="w-2.5 h-2.5 text-magenta-600" />
+                                              <span>Recommended</span>
+                                            </span>
+                                          )}
+                                          {doc.isInDemand && (
+                                            <span
+                                              title="Based on verified paid consultations in the last 90 days"
+                                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0"
+                                            >
+                                              <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                                              <span>In Demand</span>
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[11px] text-magenta-700 font-medium truncate">
+                                          {specsText}
+                                        </p>
+                                        <p className="text-[10px] text-gray-500 truncate min-h-[14px]">
+                                          {doc.yearsOfExperience != null
+                                            ? `${doc.yearsOfExperience} ${doc.yearsOfExperience === 1 ? "yr" : "yrs"} experience`
+                                            : "Available for consultation"}
+                                        </p>
+                                      </div>
+                                    </div>
+                                  );
+                                })() : (
+                                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <div className="w-11 h-11 rounded-full border-2 border-dashed border-pink-300 p-0.5 shrink-0 flex items-center justify-center bg-pink-50/50 text-[#801336]">
+                                      <Stethoscope className="w-5 h-5" />
+                                    </div>
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <span className="font-bold text-gray-800 text-xs sm:text-sm block truncate">
+                                        Select an available dermatologist
+                                      </span>
+                                      <p className="text-[11px] text-gray-500 truncate">
+                                        {displayedEligibleDoctors.length} available for {formattedPreviewDate} · Click to search &amp; choose
+                                      </p>
+                                    </div>
+                                  </div>
+                                )}
 
-                                      <div className="w-5 flex items-center justify-end shrink-0 ml-2">
-                                        {isSelected && (
-                                          <Check className="w-4 h-4 text-magenta-600 stroke-[3]" />
+                                <ChevronDown
+                                  className={`w-4 h-4 text-gray-400 shrink-0 transition-transform duration-200 ${
+                                    isDoctorDropdownOpen ? "rotate-180 text-[#801336]" : ""
+                                  }`}
+                                />
+                              </button>
+
+                              {/* Searchable Dropdown Popover (floats over content with internal scroll) */}
+                              <AnimatePresence>
+                                {isDoctorDropdownOpen && (
+                                  <motion.div
+                                    initial={{ opacity: 0, y: -4 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0, y: -4 }}
+                                    transition={{ duration: 0.12 }}
+                                    className="absolute left-0 right-0 top-full mt-1.5 rounded-2xl border border-gray-200 bg-white shadow-2xl z-50 overflow-hidden"
+                                  >
+                                    {/* Search Input */}
+                                    <div className="p-2 border-b border-gray-100 bg-slate-50/70">
+                                      <div className="relative">
+                                        <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                        <input
+                                          type="text"
+                                          value={doctorSearchQuery}
+                                          onChange={(e) => setDoctorSearchQuery(e.target.value)}
+                                          placeholder="Search by doctor name, specialization, or subspecialty..."
+                                          className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none focus:border-magenta-500"
+                                        />
+                                        {doctorSearchQuery && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setDoctorSearchQuery("")}
+                                            aria-label="Clear doctor search"
+                                            className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
                                         )}
                                       </div>
+                                    </div>
+
+                                    {/* Compact Scrollable Option List */}
+                                    <div className="max-h-64 sm:max-h-72 overflow-y-auto p-1.5 divide-y divide-gray-100">
+                                      {filteredEligibleDoctors.length === 0 ? (
+                                        <div className="p-4 text-center text-xs text-gray-500">
+                                          No available doctors match &ldquo;{doctorSearchQuery.trim()}&rdquo;.
+                                        </div>
+                                      ) : (
+                                        filteredEligibleDoctors.map(({ doc, recommendation, availableSlotCount, hasOwnHold }) => {
+                                          const isSelected = activeDutyDoctor?.id === doc.id;
+                                          const specsText = getDoctorSpecializations(doc).join(", ");
+
+                                          return (
+                                            <div
+                                              key={doc.id}
+                                              className={`p-2.5 rounded-xl transition-colors ${
+                                                isSelected
+                                                  ? "bg-magenta-50/75"
+                                                  : "hover:bg-slate-50"
+                                              }`}
+                                            >
+                                              <div className="flex items-start justify-between gap-2.5">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleDoctorSelect(doc)}
+                                                  className="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                                                >
+                                                  <DoctorAvatar
+                                                    doctorId={doc.id}
+                                                    doctor={doc}
+                                                    name={doc.name}
+                                                    className="w-9 h-9 rounded-full border border-pink-200 shrink-0 mt-0.5"
+                                                  />
+                                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                      <span className="text-xs font-bold text-gray-900 truncate">
+                                                        {doc.name}
+                                                      </span>
+                                                      <span
+                                                        className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold border shrink-0 ${
+                                                          hasOwnHold
+                                                            ? "bg-amber-50 text-amber-800 border-amber-200"
+                                                            : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                        }`}
+                                                      >
+                                                        {hasOwnHold
+                                                          ? "Your Hold"
+                                                          : `Available · ${availableSlotCount} slot${availableSlotCount === 1 ? "" : "s"}`}
+                                                      </span>
+                                                      {recommendation.isRecommended && (
+                                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-magenta-50 text-magenta-700 border border-magenta-200 shrink-0">
+                                                          <Sparkles className="w-2.5 h-2.5 text-magenta-600" />
+                                                          <span>Recommended</span>
+                                                        </span>
+                                                      )}
+                                                      {doc.isInDemand && (
+                                                        <span
+                                                          title="Based on verified paid consultations in the last 90 days"
+                                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0"
+                                                        >
+                                                          <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                                                          <span>In Demand</span>
+                                                        </span>
+                                                      )}
+                                                    </div>
+
+                                                    <p className="text-[11px] text-magenta-700 font-medium truncate">
+                                                      {specsText}
+                                                    </p>
+
+                                                    {(doc.yearsOfExperience != null || doc.subspecialty) && (
+                                                      <p className="text-[10px] text-gray-500 truncate">
+                                                        {doc.yearsOfExperience != null
+                                                          ? `${doc.yearsOfExperience} ${doc.yearsOfExperience === 1 ? "yr" : "yrs"} exp`
+                                                          : ""}
+                                                        {doc.yearsOfExperience != null && doc.subspecialty ? " · " : ""}
+                                                        {doc.subspecialty ? `Subspecialty: ${doc.subspecialty}` : ""}
+                                                      </p>
+                                                    )}
+
+                                                    {recommendation.isRecommended && recommendation.reason && (
+                                                      <p className="text-[10px] text-magenta-700/90 leading-snug">
+                                                        {recommendation.reason}
+                                                      </p>
+                                                    )}
+                                                  </div>
+                                                </button>
+
+                                                <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                                                  <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setProfileModalDoctorId(doc.id);
+                                                    }}
+                                                    className="px-2 py-1 rounded-lg text-[10px] font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 transition-colors cursor-pointer"
+                                                  >
+                                                    About Doctor
+                                                  </button>
+                                                  {isSelected && (
+                                                    <Check className="w-3.5 h-3.5 text-magenta-600 stroke-[3]" />
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
+                            </div>
+
+                            {/* Slot 2: Reserved Selected-Doctor Summary Area */}
+                            <div className="min-h-[82px] px-3 py-2.5 rounded-2xl bg-slate-50/90 border border-gray-200/80 flex items-center">
+                              {activeEligibleEntry ? (() => {
+                                const { doc, recommendation, availableSlotCount, hasOwnHold } = activeEligibleEntry;
+                                const specsText = getDoctorSpecializations(doc).join(", ");
+                                return (
+                                  <div className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="text-[11px] font-bold text-gray-900 truncate">
+                                          Selected: {doc.name}
+                                        </span>
+                                        <span
+                                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-semibold border shrink-0 ${
+                                            hasOwnHold
+                                              ? "bg-amber-50 text-amber-800 border-amber-200"
+                                              : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                          }`}
+                                        >
+                                          {hasOwnHold
+                                            ? "Active Hold Preserved"
+                                            : `${availableSlotCount} slot${availableSlotCount === 1 ? "" : "s"} available`}
+                                        </span>
+                                      </div>
+                                      <p className="text-[11px] text-gray-600 truncate">
+                                        {specsText}
+                                        {doc.yearsOfExperience != null
+                                          ? ` · ${doc.yearsOfExperience} ${doc.yearsOfExperience === 1 ? "yr" : "yrs"} exp`
+                                          : ""}
+                                        {doc.subspecialty ? ` · ${doc.subspecialty}` : ""}
+                                      </p>
+                                      <p className="text-[10px] text-magenta-700 font-medium truncate min-h-[15px]">
+                                        {recommendation.isRecommended && recommendation.reason
+                                          ? recommendation.reason
+                                          : ""}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={isDateAvailabilityPending}
+                                      onClick={() => setProfileModalDoctorId(doc.id)}
+                                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 transition-colors cursor-pointer disabled:cursor-wait shrink-0 self-start sm:self-center"
+                                    >
+                                      <User className="w-3 h-3 text-magenta-600" />
+                                      <span>About Doctor</span>
                                     </button>
-                                  );
-                                })}
-                              </motion.div>
-                            )}
-                          </AnimatePresence>
-                        </div>
-                      )}
+                                  </div>
+                                );
+                              })() : (
+                                <p className="text-[11px] text-gray-500 leading-relaxed">
+                                  Choose an available dermatologist above to preview their profile summary and view consultation time slots for{" "}
+                                  <span className="font-semibold text-gray-700">{formattedPreviewDate}</span>.
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Slot 3: Reserved Recommendation / Availability Info Area */}
+                            <div className="min-h-[48px] flex items-center">
+                              {selectedScanCondition && !hasRecommendedEligibleDoctor ? (
+                                <div className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-gray-200/80 text-[11px] text-gray-600 leading-snug flex items-start gap-2">
+                                  <Info className="w-3.5 h-3.5 text-gray-400 shrink-0 mt-0.5" />
+                                  <span>
+                                    No condition-specific specialization match is available for{" "}
+                                    <strong className="font-semibold text-gray-800">{selectedScanCondition}</strong> on this date. All available dermatologists above can still be booked.
+                                  </span>
+                                </div>
+                              ) : hasRecommendedEligibleDoctor ? (
+                                <p className="text-[10px] text-gray-500 leading-snug">
+                                  {PRELIMINARY_RECOMMENDATION_DISCLAIMER}
+                                </p>
+                              ) : (
+                                <p className="text-[10px] text-gray-400 leading-snug">
+                                  Only active dermatologists with configured shifts and open slots for {formattedPreviewDate} are listed.
+                                </p>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     {/* 2. Minimal Landscape Calendar Card */}
@@ -4935,7 +4858,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                               disabled={isDisabled}
                               onClick={() => {
                                 if (!isDisabled) {
-                                  setSelectedDate(cell.dateStr);
+                                  handleCalendarDateSelect(cell.dateStr);
                                 }
                               }}
                               className={`min-h-[58px] sm:min-h-[64px] p-2 sm:p-2.5 rounded-2xl border text-left transition-all relative flex flex-col justify-between ${isSelected
@@ -5048,13 +4971,25 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                               </p>
                               {onDutyDoctorsForDate.length > 0 ? (
                                 <p className="text-[11px] text-magenta-700 font-semibold">
-                                  Select an attending doctor from the dropdown above.
+                                  Select an attending doctor from the Attending Dermatologist list.
                                 </p>
                               ) : (
                                 <p className="text-[11px] text-gray-500">
                                   No doctors are on duty for this date. Please pick another day on the calendar.
                                 </p>
                               )}
+                            </>
+                          ) : !activeDutyDoctor && isOccupancyCurrentForDate && eligibleClinicDoctors.length === 0 ? (
+                            <>
+                              <div className="w-10 h-10 rounded-full bg-pink-50 border border-pink-200 flex items-center justify-center text-[#801336]">
+                                <Calendar className="w-5 h-5" />
+                              </div>
+                              <p className="text-xs sm:text-sm font-bold text-gray-800">
+                                No doctors are available for this date.
+                              </p>
+                              <p className="text-gray-500 text-[11px] max-w-xs">
+                                Please choose another appointment date on the calendar.
+                              </p>
                             </>
                           ) : !activeDutyDoctor ? (
                             <>
@@ -5065,7 +5000,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                                 Select an attending doctor.
                               </p>
                               <p className="text-gray-500 text-[11px] max-w-xs">
-                                Choose an attending doctor from the dropdown above to view available consultation slots.
+                                Choose an available dermatologist from the dropdown to view consultation time slots.
                               </p>
                             </>
                           ) : (
@@ -5150,7 +5085,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                                         doctorScopesOverlap(myActiveHold.doctorId, activeDutyDoctor?.id)
                                       );
                                       const isSlotSelected = selectedTime === slot.slotTime;
-                                      const isClickable = ((hasAuthoritativeOccupancy && !availabilityError && slot.isAvailable) || isOwnHold);
+                                      const isClickable = ((isOccupancyCurrentForDate && !availabilityError && slot.isAvailable) || isOwnHold);
                                       const isSlotReserved = Boolean(!isOwnHold && (slot.occupancyType === "reserved" || slot.isReserved));
                                       const isSlotBooked = Boolean(!isOwnHold && (slot.occupancyType === "booked" || (slot.isBooked && !slot.isReserved)));
 
@@ -5365,6 +5300,28 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
 
                       {/* Action Buttons */}
                       <div className="space-y-2 pt-2 border-t border-gray-100">
+                        {submitError && (
+                          <div
+                            role="alert"
+                            className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2"
+                          >
+                            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                            <span className="flex-1 leading-relaxed">
+                              {formatUserFriendlyBookingError(
+                                submitError,
+                                selectedSlot?.timeRange || (selectedTime ? formatTime12h(selectedTime) : undefined)
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSubmitError(null)}
+                              aria-label="Dismiss booking error"
+                              className="text-rose-400 hover:text-rose-600 cursor-pointer shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleSubmitAppointment()}
@@ -5472,7 +5429,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                     <div className="space-y-1">
                       <h4 className="font-bold text-gray-900 text-xs sm:text-[13px]">Choose Your Attending Dermatologist</h4>
                       <p className="text-gray-600 leading-relaxed text-[11px]">
-                        Click on the <strong>Attending Dermatologist</strong> dropdown to select which specialist you prefer. You can see their photo, full name, and registered clinical specializations.
+                        Choose your preferred specialist from the <strong>Attending Dermatologist</strong> list. You can view their photo, specializations, profile background, and availability before selecting.
                       </p>
                     </div>
                   </div>
@@ -6026,6 +5983,241 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
               </motion.div>
             </div>
           )}
+        </AnimatePresence>
+      </ModalPortal>
+
+      {/* Read-Only About Doctor Modal (independent from current doctor & slot selection) */}
+      <ModalPortal isOpen={Boolean(profileModalDoctorEntry)}>
+        <AnimatePresence>
+          {profileModalDoctorEntry && (() => {
+            const { doc, recommendation } = profileModalDoctorEntry;
+            const docSpecs = getDoctorSpecializations(doc);
+            const isDocSelected = activeDutyDoctor?.id === doc.id;
+            const assignedSchedule = doc.assignedDutySchedule || null;
+            const configuredScheduleRows = assignedSchedule
+              ? ALL_DAYS_OF_WEEK.map((day) => ({
+                  day,
+                  shifts: assignedSchedule.weeklyShifts[day] || [],
+                })).filter((entry) => entry.shifts.length > 0)
+              : [];
+            const hasAnyCredentials = Boolean(
+              doc.yearsOfExperience != null ||
+              doc.subspecialty ||
+              doc.education ||
+              doc.certifications ||
+              doc.affiliations
+            );
+
+            return (
+              <div
+                onClick={() => setProfileModalDoctorId(null)}
+                className="fixed inset-0 z-[9998] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.96, y: 8 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.96, y: 8 }}
+                  transition={{ duration: 0.15 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white rounded-3xl shadow-2xl border border-gray-200 w-full max-w-lg max-h-[88vh] overflow-y-auto p-5 sm:p-6 space-y-4 text-left"
+                >
+                  {/* Header */}
+                  <div className="flex items-start justify-between gap-3 pb-4 border-b border-gray-100">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <DoctorAvatar
+                        doctorId={doc.id}
+                        doctor={doc}
+                        name={doc.name}
+                        className="w-14 h-14 rounded-2xl border border-pink-200 shrink-0 text-base font-bold"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="text-base font-bold text-gray-900 leading-snug">
+                          {doc.name}
+                        </h3>
+                        <p className="text-xs font-semibold text-magenta-700">
+                          {docSpecs.join(", ")}
+                        </p>
+                        {selectedClinic?.name && (
+                          <p className="text-[11px] text-gray-500 flex items-center gap-1">
+                            <Building2 className="w-3 h-3 text-gray-400 shrink-0" />
+                            <span className="truncate">{selectedClinic.name}</span>
+                          </p>
+                        )}
+                        {(recommendation.isRecommended || doc.isInDemand) && (
+                          <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                            {recommendation.isRecommended && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-magenta-50 text-magenta-700 border border-magenta-200">
+                                <Sparkles className="w-2.5 h-2.5 text-magenta-600" />
+                                <span>Recommended for your skin concern</span>
+                              </span>
+                            )}
+                            {doc.isInDemand && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                                <span>In Demand</span>
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setProfileModalDoctorId(null)}
+                      aria-label="Close doctor profile"
+                      className="p-1.5 rounded-xl text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Recommendation Context (Preliminary Screening Only) */}
+                  {recommendation.isRecommended && recommendation.reason && (
+                    <div className="p-3 rounded-2xl bg-magenta-50/70 border border-magenta-200/70 space-y-1">
+                      <p className="text-[11px] font-semibold text-magenta-900">
+                        {recommendation.reason}
+                      </p>
+                      <p className="text-[10px] text-magenta-800/80 leading-relaxed">
+                        {PRELIMINARY_RECOMMENDATION_DISCLAIMER}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Public-Safe Professional Background */}
+                  <div className="space-y-2.5">
+                    {doc.yearsOfExperience != null && (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5 mb-1">
+                          <Briefcase className="w-3.5 h-3.5 text-magenta-600" />
+                          <span>Years of Experience</span>
+                        </span>
+                        <p className="text-xs font-semibold text-gray-900">
+                          {doc.yearsOfExperience} {doc.yearsOfExperience === 1 ? "year" : "years"}
+                        </p>
+                      </div>
+                    )}
+
+                    {doc.subspecialty && (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5 mb-1">
+                          <Stethoscope className="w-3.5 h-3.5 text-magenta-600" />
+                          <span>Subspecialty</span>
+                        </span>
+                        <p className="text-xs font-semibold text-gray-900">
+                          {doc.subspecialty}
+                        </p>
+                      </div>
+                    )}
+
+                    {doc.education && (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5 mb-1">
+                          <GraduationCap className="w-3.5 h-3.5 text-magenta-600" />
+                          <span>Education &amp; Training</span>
+                        </span>
+                        <p className="text-xs text-gray-700 whitespace-pre-line leading-relaxed">
+                          {doc.education}
+                        </p>
+                      </div>
+                    )}
+
+                    {doc.certifications && (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5 mb-1">
+                          <Award className="w-3.5 h-3.5 text-magenta-600" />
+                          <span>Board &amp; Professional Certifications</span>
+                        </span>
+                        <p className="text-xs text-gray-700 whitespace-pre-line leading-relaxed">
+                          {doc.certifications}
+                        </p>
+                      </div>
+                    )}
+
+                    {doc.affiliations && (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5 mb-1">
+                          <Building2 className="w-3.5 h-3.5 text-magenta-600" />
+                          <span>Professional Affiliations &amp; Societies</span>
+                        </span>
+                        <p className="text-xs text-gray-700 whitespace-pre-line leading-relaxed">
+                          {doc.affiliations}
+                        </p>
+                      </div>
+                    )}
+
+                    {!hasAnyCredentials && (
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-dashed border-gray-200 text-center">
+                        <p className="text-xs text-gray-500">
+                          Additional professional background and credentials have not been provided yet by this doctor.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Actual Saved Duty Schedule (never fabricated defaults) */}
+                    <div className="p-3 rounded-2xl bg-slate-50 border border-gray-100 space-y-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-magenta-600" />
+                        <span>Configured Duty Schedule</span>
+                      </span>
+                      {configuredScheduleRows.length > 0 ? (
+                        <div className="space-y-1 pt-0.5">
+                          {configuredScheduleRows.map(({ day, shifts }) => (
+                            <div key={day} className="flex items-start justify-between gap-2 text-xs">
+                              <span className="font-semibold text-gray-700 shrink-0">{day}</span>
+                              <span className="text-gray-600 text-right">
+                                {shifts
+                                  .map((s) => `${formatTime12h(s.startTime)} – ${formatTime12h(s.endTime)}`)
+                                  .join(", ")}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-gray-500">No duty schedule configured yet.</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Footer */}
+                  <div className="pt-3 border-t border-gray-100 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setProfileModalDoctorId(null)}
+                      className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDocSelected || !profileModalDoctorEntry.isEligibleForSelectedDate}
+                      onClick={() => {
+                        if (profileModalDoctorEntry.isEligibleForSelectedDate) {
+                          handleDoctorSelect(doc);
+                          setProfileModalDoctorId(null);
+                        }
+                      }}
+                      className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors inline-flex items-center gap-1.5 ${
+                        isDocSelected
+                          ? "bg-magenta-50 text-magenta-700 border border-magenta-200 cursor-default"
+                          : !profileModalDoctorEntry.isEligibleForSelectedDate
+                            ? "bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed"
+                            : "bg-magenta-600 hover:bg-magenta-700 text-white cursor-pointer"
+                      }`}
+                    >
+                      {isDocSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                      <span>
+                        {isDocSelected
+                          ? "Selected Doctor"
+                          : !profileModalDoctorEntry.isEligibleForSelectedDate
+                            ? "Unavailable on Selected Date"
+                            : "Select Doctor"}
+                      </span>
+                    </button>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
         </AnimatePresence>
       </ModalPortal>
 

@@ -741,162 +741,194 @@ export default function ClinicSettingsPage() {
     isSavingRef.current = true;
 
     const cleanServicesToSave = deduplicateServices(selectedServices);
+    const trimmedOperatingDays = settings.operatingDays.trim();
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-    // 1. Prepare settings and update local state and localStorage for instant synchronization
-    const settingsToSave: ClinicSettings = {
-      ...settings,
-      status: isCurrentlyVerified ? "verified" : settings.status,
-      id: targetClinicId || settings.id || undefined,
-      consultationFee: settings.consultationFee || "",
-      servicesOffered: JSON.stringify(cleanServicesToSave),
-      hours: `${settings.operatingDays || "Monday - Saturday"}: ${formatTime12h(settings.openTime || "08:00")} – ${formatTime12h(settings.closeTime || "17:00")}`,
-      slotIntervalMinutes: settings.slotIntervalMinutes || 30,
-      conflictingDoctorIds: Array.from(new Set(scheduleConflicts.map((c) => c.doctorId))),
-      scheduleConflictsCount: scheduleConflicts.length,
-    };
-
-    setSettings(settingsToSave);
+    // 1. Synchronize clinic details, operating hours, consultation fee and services to Supabase first
     try {
-      localStorage.setItem("dermai_clinic_settings", JSON.stringify(settingsToSave));
-    } catch { }
-
-    // Also update matching clinic application cache for search and booking
-    try {
-      const appsRaw = localStorage.getItem("dermai_clinic_applications");
-      if (appsRaw) {
-        const apps = JSON.parse(appsRaw);
-        if (Array.isArray(apps)) {
-          const updatedApps = apps.map((app: any) => {
-            if (
-              (targetClinicId && String(app.id) === String(targetClinicId)) ||
-              (settings.name && app.name && app.name.toLowerCase().trim() === settings.name.toLowerCase().trim()) ||
-              (settings.email && app.email && app.email.toLowerCase().trim() === settings.email.toLowerCase().trim())
-            ) {
-              return {
-                ...app,
-                status: isCurrentlyVerified ? "verified" : app.status,
-                name: settings.name || app.name,
-                address: settings.address || app.address,
-                district: settings.location || app.district,
-                phone: settings.phone || app.phone,
-                email: settings.email || app.email,
-                consultationFee: settings.consultationFee || app.consultationFee,
-                description: settings.description || app.description,
-                operatingDays: settings.operatingDays,
-                openTime: settings.openTime,
-                closeTime: settings.closeTime,
-                hours: `${settings.operatingDays || "Monday - Saturday"}: ${formatTime12h(settings.openTime || "08:00")} – ${formatTime12h(settings.closeTime || "17:00")}`,
-                slotIntervalMinutes: settings.slotIntervalMinutes || 30,
-                services: cleanServicesToSave,
-                servicesOffered: JSON.stringify(cleanServicesToSave),
-                latitude: settings.latitude,
-                longitude: settings.longitude,
-              };
-            }
-            return app;
-          });
-          localStorage.setItem("dermai_clinic_applications", JSON.stringify(updatedApps));
-        }
+      let { data: { session } } = await supabase.auth.getSession();
+      if (!session) {
+        try {
+          const { data: userData } = await supabase.auth.getUser();
+          if (userData?.user) {
+            session = (await supabase.auth.getSession()).data.session;
+          }
+        } catch { }
       }
-    } catch { }
 
-    // 2. Synchronize clinic details, operating hours, consultation fee and services to Supabase
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
       const userId = session?.user?.id;
-      const feeNumber = settings.consultationFee.trim() !== "" ? parseFloat(settings.consultationFee) : null;
+      if (!userId) {
+        throw new Error("Your session has expired. Please sign in again before saving clinic settings.");
+      }
 
-      if (targetClinicId || userId || settings.email) {
-        const payload: Record<string, any> = {
-          name: settings.name,
-          address: settings.address,
-          district: settings.location || settings.address,
-          phone: settings.phone,
-          email: settings.email,
-          consultation_fee: feeNumber,
-          description: settings.description,
-          latitude: settings.latitude,
-          longitude: settings.longitude,
-        };
-        if (settings.logo) {
-          payload.logo_url = settings.logo;
+      let resolvedClinicId =
+        targetClinicId && uuidPattern.test(targetClinicId) ? targetClinicId : null;
+
+      if (!resolvedClinicId) {
+        const { data: ownedClinic, error: lookupError } = await supabase
+          .from("clinic")
+          .select("clinic_id")
+          .eq("owner_user_id", userId)
+          .maybeSingle();
+        if (lookupError) {
+          throw new Error(lookupError.message || "Could not verify your clinic account before saving.");
         }
-        if (userId) {
-          payload.owner_user_id = userId;
-        }
-        if (isCurrentlyVerified) {
-          payload.verified = true;
-          payload.status = "approved";
-        }
-
-        let query = supabase.from("clinic").update(payload);
-
-        if (targetClinicId) {
-          query = query.eq("clinic_id", targetClinicId);
-        } else if (userId) {
-          query = query.eq("owner_user_id", userId);
-        } else if (settings.email) {
-          query = query.ilike("email", settings.email);
-        }
-        const { data: updatedClinic, error: updateClinicError } = await query.select("clinic_id").maybeSingle();
-        if (updateClinicError) {
-          throw new Error(updateClinicError.message || "Failed to update clinic record in database.");
-        }
-        const effectiveClinicId = targetClinicId || updatedClinic?.clinic_id;
-
-        if (effectiveClinicId) {
-          if (!dbClinicId) {
-            setDbClinicId(effectiveClinicId);
-          }
-
-          // Update operating hours
-          try {
-            const { error: ohDelError } = await supabase.from("clinic_operating_hours").delete().eq("clinic_id", effectiveClinicId);
-            if (ohDelError) console.warn("Could not delete clinic_operating_hours:", ohDelError);
-            if (settings.operatingDays) {
-              const { error: ohInsError } = await supabase.from("clinic_operating_hours").insert({
-                clinic_id: effectiveClinicId,
-                day_of_week: settings.operatingDays,
-                open_time: settings.openTime || "08:00",
-                close_time: settings.closeTime || "17:00",
-              });
-              if (ohInsError) throw new Error(`Failed to save operating hours: ${ohInsError.message}`);
-            }
-          } catch (ohEx: any) {
-            console.warn("Could not write clinic_operating_hours:", ohEx);
-            throw ohEx;
-          }
-
-          // Update services - delete previous records and insert deduplicated clean services
-          try {
-            const { error: svDelError } = await supabase.from("clinic_service_offered").delete().eq("clinic_id", effectiveClinicId);
-            if (svDelError) console.warn("Could not delete clinic_service_offered:", svDelError);
-            if (cleanServicesToSave.length > 0) {
-              const { error: svInsError } = await supabase.from("clinic_service_offered").insert(
-                cleanServicesToSave.map((s) => ({
-                  clinic_id: effectiveClinicId,
-                  service_name: s,
-                }))
-              );
-              if (svInsError) throw new Error(`Failed to save services: ${svInsError.message}`);
-            }
-          } catch (svEx: any) {
-            console.warn("Could not write clinic_service_offered:", svEx);
-            throw svEx;
-          }
+        if (ownedClinic?.clinic_id && uuidPattern.test(ownedClinic.clinic_id)) {
+          resolvedClinicId = ownedClinic.clinic_id;
         }
       }
+
+      if (!resolvedClinicId) {
+        throw new Error("Could not find a valid clinic record for your account. Please refresh the page and try again.");
+      }
+
+      const parsedFee = settings.consultationFee.trim() !== "" ? parseFloat(settings.consultationFee) : null;
+      const feeNumber = parsedFee !== null && !Number.isNaN(parsedFee) ? parsedFee : null;
+
+      // Owner-editable clinic profile fields ONLY (never mutate protected owner_user_id, verified, or status)
+      const payload: Record<string, any> = {
+        name: settings.name,
+        address: settings.address,
+        district: settings.location || settings.address,
+        phone: settings.phone,
+        email: settings.email,
+        consultation_fee: feeNumber,
+        description: settings.description,
+        latitude: settings.latitude,
+        longitude: settings.longitude,
+      };
+      if (settings.logo) {
+        payload.logo_url = settings.logo;
+      }
+
+      const { data: updatedClinic, error: updateClinicError } = await supabase
+        .from("clinic")
+        .update(payload)
+        .eq("clinic_id", resolvedClinicId)
+        .select("clinic_id")
+        .maybeSingle();
+
+      if (updateClinicError) {
+        throw new Error(updateClinicError.message || "Failed to update clinic record in database.");
+      }
+      if (!updatedClinic?.clinic_id) {
+        throw new Error("Unable to update clinic settings. Please confirm you are signed in as the clinic owner and try again.");
+      }
+
+      const effectiveClinicId = updatedClinic.clinic_id;
+      if (!dbClinicId || dbClinicId !== effectiveClinicId) {
+        setDbClinicId(effectiveClinicId);
+      }
+
+      // Update operating hours (preserves values such as "Monday - Sunday")
+      const { error: ohDelError } = await supabase
+        .from("clinic_operating_hours")
+        .delete()
+        .eq("clinic_id", effectiveClinicId);
+      if (ohDelError) {
+        throw new Error(`Failed to update operating hours: ${ohDelError.message}`);
+      }
+      if (trimmedOperatingDays) {
+        const { error: ohInsError } = await supabase.from("clinic_operating_hours").insert({
+          clinic_id: effectiveClinicId,
+          day_of_week: trimmedOperatingDays,
+          open_time: settings.openTime || "08:00",
+          close_time: settings.closeTime || "17:00",
+        });
+        if (ohInsError) {
+          throw new Error(`Failed to save operating hours: ${ohInsError.message}`);
+        }
+      }
+
+      // Update services - delete previous records and insert deduplicated clean services
+      const { error: svDelError } = await supabase
+        .from("clinic_service_offered")
+        .delete()
+        .eq("clinic_id", effectiveClinicId);
+      if (svDelError) {
+        throw new Error(`Failed to update services: ${svDelError.message}`);
+      }
+      if (cleanServicesToSave.length > 0) {
+        const { error: svInsError } = await supabase.from("clinic_service_offered").insert(
+          cleanServicesToSave.map((s) => ({
+            clinic_id: effectiveClinicId,
+            service_name: s,
+          }))
+        );
+        if (svInsError) {
+          throw new Error(`Failed to save services: ${svInsError.message}`);
+        }
+      }
+
+      // 2. Update local state and localStorage caches ONLY AFTER all database writes succeeded
+      const settingsToSave: ClinicSettings = {
+        ...settings,
+        operatingDays: trimmedOperatingDays || settings.operatingDays,
+        status: isCurrentlyVerified ? "verified" : settings.status,
+        id: effectiveClinicId,
+        consultationFee: settings.consultationFee || "",
+        servicesOffered: JSON.stringify(cleanServicesToSave),
+        hours: `${trimmedOperatingDays || settings.operatingDays || "Monday - Saturday"}: ${formatTime12h(settings.openTime || "08:00")} – ${formatTime12h(settings.closeTime || "17:00")}`,
+        slotIntervalMinutes: settings.slotIntervalMinutes || 30,
+        conflictingDoctorIds: Array.from(new Set(scheduleConflicts.map((c) => c.doctorId))),
+        scheduleConflictsCount: scheduleConflicts.length,
+      };
+
+      setSettings(settingsToSave);
+      try {
+        localStorage.setItem("dermai_clinic_settings", JSON.stringify(settingsToSave));
+      } catch { }
+
+      // Also update matching clinic application cache for search and booking
+      try {
+        const appsRaw = localStorage.getItem("dermai_clinic_applications");
+        if (appsRaw) {
+          const apps = JSON.parse(appsRaw);
+          if (Array.isArray(apps)) {
+            const updatedApps = apps.map((app: any) => {
+              if (
+                String(app.id) === String(effectiveClinicId) ||
+                (settings.name && app.name && app.name.toLowerCase().trim() === settings.name.toLowerCase().trim()) ||
+                (settings.email && app.email && app.email.toLowerCase().trim() === settings.email.toLowerCase().trim())
+              ) {
+                return {
+                  ...app,
+                  status: isCurrentlyVerified ? "verified" : app.status,
+                  name: settings.name || app.name,
+                  address: settings.address || app.address,
+                  district: settings.location || app.district,
+                  phone: settings.phone || app.phone,
+                  email: settings.email || app.email,
+                  consultationFee: settings.consultationFee || app.consultationFee,
+                  description: settings.description || app.description,
+                  operatingDays: trimmedOperatingDays || settings.operatingDays,
+                  openTime: settings.openTime,
+                  closeTime: settings.closeTime,
+                  hours: `${trimmedOperatingDays || settings.operatingDays || "Monday - Saturday"}: ${formatTime12h(settings.openTime || "08:00")} – ${formatTime12h(settings.closeTime || "17:00")}`,
+                  slotIntervalMinutes: settings.slotIntervalMinutes || 30,
+                  services: cleanServicesToSave,
+                  servicesOffered: JSON.stringify(cleanServicesToSave),
+                  latitude: settings.latitude,
+                  longitude: settings.longitude,
+                };
+              }
+              return app;
+            });
+            localStorage.setItem("dermai_clinic_applications", JSON.stringify(updatedApps));
+          }
+        }
+      } catch { }
 
       logAuditEvent({
         role: "clinic",
         category: "Clinic",
         action: "Clinic Profile Updated",
         target: settings.name || "Clinic Profile",
-        details: `Updated clinic settings for "${settings.name}": operating hours (${settings.operatingDays || "Mon-Sat"} ${settings.openTime || "08:00"}-${settings.closeTime || "17:00"}), fee (₱${settings.consultationFee || "0"}), location: ${settings.location || settings.address}.`,
+        details: `Updated clinic settings for "${settings.name}": operating hours (${trimmedOperatingDays || settings.operatingDays || "Mon-Sat"} ${settings.openTime || "08:00"}-${settings.closeTime || "17:00"}), fee (₱${settings.consultationFee || "0"}), location: ${settings.location || settings.address}.`,
         metadata: {
           clinicName: settings.name,
           consultationFee: settings.consultationFee,
-          operatingDays: settings.operatingDays,
+          operatingDays: trimmedOperatingDays || settings.operatingDays,
           location: settings.location || settings.address,
         },
       }).catch(() => { });
