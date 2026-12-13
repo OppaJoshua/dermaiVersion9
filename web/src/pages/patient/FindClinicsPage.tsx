@@ -35,6 +35,10 @@ import "leaflet/dist/leaflet.css";
 import { useAuth } from "@/context/AuthContext";
 import { DoctorAvatar } from "@/components/common/DoctorAvatar";
 import { ModalPortal } from "@/components/common/ModalPortal";
+import {
+    evaluateDoctorConditionMatch,
+    PRELIMINARY_RECOMMENDATION_DISCLAIMER,
+} from "@/lib/doctorRecommendations";
 
 // Calculate geographical distance in kilometers using Haversine formula
 function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -103,6 +107,7 @@ export type ClinicDoctorItem = {
     doctor_id?: string;
     name: string;
     specialization: string;
+    specializations?: string[];
     photo_url?: string;
     photo?: string;
     prc_license?: string | null;
@@ -112,6 +117,7 @@ export type ClinicDoctorItem = {
     education?: string | null;
     certifications?: string | null;
     isInDemand?: boolean;
+    inDemandRank?: number | null;
 };
 
 export type ClinicItem = {
@@ -196,26 +202,19 @@ const CONDITION_SYNONYMS: Record<string, string[]> = {
 
     "atopic dermatitis": [
         "atopic dermatitis",
+        "atopic eczema",
+        "pediatric eczema",
         "eczema",
-        "itchy rash",
-        "itch",
-        "dry skin",
-        "red rash",
-        "skin allergy",
-        "dermatitis",
+        "atopic skin",
         "general dermatology"
     ],
 
     "contact dermatitis": [
+        "allergic contact dermatitis",
+        "irritant contact dermatitis",
         "contact dermatitis",
-        "dermatitis",
-        "skin irritation",
-        "skin allergy",
-        "allergic rash",
-        "irritant rash",
-        "itchy rash",
-        "red rash",
-        "itch",
+        "contact allergy",
+        "patch testing",
         "general dermatology"
     ],
 
@@ -257,6 +256,9 @@ function tokenizeSearchQuery(query: string): string[] {
 
 function clinicTreatsCondition(clinic: ClinicItem, condition: string): boolean {
     if (!condition || condition === "Assessment Queued") return true;
+    if ((clinic.doctors || []).some((d) => doctorMatchesConcern(d, condition))) {
+        return true;
+    }
     const condLower = condition.toLowerCase().trim();
     const synonyms =
         CONDITION_SYNONYMS[condLower] ||
@@ -268,7 +270,7 @@ function clinicTreatsCondition(clinic: ClinicItem, condition: string): boolean {
         clinic.name,
         clinic.description,
         ...(clinic.conditionsTreated || []),
-        ...(clinic.doctors || []).map((d) => `${d.name} ${d.specialization} ${d.subspecialty || ""}`),
+        ...(clinic.doctors || []).map((d) => `${d.specialization} ${d.subspecialty || ""}`),
     ].join(" ").toLowerCase();
 
     return synonyms.some((syn) => allClinicText.includes(syn));
@@ -276,28 +278,14 @@ function clinicTreatsCondition(clinic: ClinicItem, condition: string): boolean {
 
 function doctorMatchesConcern(doc: ClinicDoctorItem | null | undefined, condition: string | null | undefined): boolean {
     if (!doc || !condition || condition === "Assessment Queued") return false;
-    const condLower = condition.toLowerCase().trim();
-    if (!condLower) return false;
-
-    const synonyms =
-        CONDITION_SYNONYMS[condLower] ||
-        (condLower === "acne" ? CONDITION_SYNONYMS["acne vulgaris"] : null) ||
-        (condLower === "eczema" ? CONDITION_SYNONYMS["atopic dermatitis"] : null) ||
-        [condLower];
-
-    // Filter out generic "general dermatology" to match against specific expertise
-    const specificSynonyms = synonyms.filter((syn) => syn !== "general dermatology");
-
-    const docText = [
-        doc.specialization,
-        doc.subspecialty,
-    ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-
-    if (!docText) return false;
-    return specificSynonyms.some((syn) => docText.includes(syn));
+    return evaluateDoctorConditionMatch(
+        {
+            specializations: doc.specializations,
+            specialization: doc.specialization,
+            subspecialty: doc.subspecialty,
+        },
+        condition
+    ).isRecommended;
 }
 
 function parseNumericFee(feeStr: string | null | undefined): number {
@@ -332,7 +320,7 @@ function mapRawClinicToItem(
     servicesMap?: Map<string, string[]>,
     hoursMap?: Map<string, any[]>,
     photosMap?: Map<string, string[]>,
-    inDemandDoctorIds?: Set<string>
+    inDemandRankMap?: Map<string, number>
 ): ClinicItem {
     const clinicId = String(c.clinic_id || c.id);
 
@@ -357,15 +345,20 @@ function mapRawClinicToItem(
         docList = rawDocs
             .filter((d: any) => d.status !== "inactive" && (d.doctor_name || d.name))
             .map((d: any) => {
-                const specFromJunction = Array.isArray(d.doctor_specializations)
-                    ? d.doctor_specializations.map((ds: any) => ds.specializations?.name || ds.specialization?.name).filter(Boolean).join(", ")
-                    : "";
+                const specListFromJunction: string[] = Array.isArray(d.doctor_specializations)
+                    ? d.doctor_specializations
+                        .map((ds: any) => ds.specializations?.name || ds.specialization?.name)
+                        .filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+                    : [];
+                const specFromJunction = specListFromJunction.join(", ");
                 const dId = String(d.doctor_id || d.id || "");
+                const demandRank = inDemandRankMap?.get(dId);
                 return {
                     id: d.doctor_id || d.id,
                     doctor_id: d.doctor_id || d.id,
                     name: d.doctor_name || d.name,
                     specialization: specFromJunction || d.specialization || c.specialization || "General Dermatology",
+                    specializations: specListFromJunction.length > 0 ? specListFromJunction : undefined,
                     photo_url: d.photo_url || d.photo,
                     photo: d.photo_url || d.photo,
                     prc_license: d.prc_license || null,
@@ -374,11 +367,13 @@ function mapRawClinicToItem(
                     affiliations: d.affiliations || null,
                     education: d.education || null,
                     certifications: d.certifications || null,
-                    isInDemand: inDemandDoctorIds ? inDemandDoctorIds.has(dId) : false,
+                    isInDemand: demandRank !== undefined,
+                    inDemandRank: demandRank !== undefined ? demandRank : null,
                 };
             });
     } else if (c.doctor || c.doctor_name) {
         const dId = String(c.doctor_id || c.doctorId || "");
+        const demandRank = inDemandRankMap?.get(dId);
         docList = [{
             id: c.doctor_id || c.doctorId,
             name: c.doctor || c.doctor_name,
@@ -391,7 +386,8 @@ function mapRawClinicToItem(
             affiliations: c.affiliations || null,
             education: c.education || null,
             certifications: c.certifications || null,
-            isInDemand: inDemandDoctorIds ? inDemandDoctorIds.has(dId) : false,
+            isInDemand: demandRank !== undefined,
+            inDemandRank: demandRank !== undefined ? demandRank : null,
         }];
     }
 
@@ -733,14 +729,16 @@ export default function FindClinicsPage() {
         try {
             let mappedClinics: ClinicItem[] = [];
 
-            // Query in-demand doctor IDs once alongside clinics to avoid N+1 queries
-            const inDemandSet = new Set<string>();
+            // Query ranked in-demand doctor IDs once alongside clinics (preserves RPC popularity order)
+            const inDemandRankMap = new Map<string, number>();
             try {
                 const { data: inDemandData, error: inDemandErr } = await supabase.rpc("get_in_demand_doctor_ids");
                 if (!inDemandErr && Array.isArray(inDemandData)) {
                     inDemandData.forEach((row: any) => {
-                        const dId = String(row?.doctor_id || row || "");
-                        if (dId) inDemandSet.add(dId);
+                        const dId = String(typeof row === "string" ? row : (row?.doctor_id || ""));
+                        if (dId && !inDemandRankMap.has(dId)) {
+                            inDemandRankMap.set(dId, inDemandRankMap.size);
+                        }
                     });
                 }
             } catch {
@@ -793,7 +791,7 @@ export default function FindClinicsPage() {
                 .or("status.eq.approved,status.eq.verified");
 
             if (!nestedError && nestedData && nestedData.length > 0) {
-                mappedClinics = nestedData.map((c: any) => mapRawClinicToItem(c, undefined, undefined, undefined, undefined, inDemandSet));
+                mappedClinics = nestedData.map((c: any) => mapRawClinicToItem(c, undefined, undefined, undefined, undefined, inDemandRankMap));
             } else {
                 const { data: clinicRows, error: clinicErr } = await supabase
                     .from("clinic")
@@ -844,7 +842,7 @@ export default function FindClinicsPage() {
                     }
 
                     mappedClinics = clinicRows.map((c: any) =>
-                        mapRawClinicToItem(c, doctorsMap, servicesMap, hoursMap, photosMap, inDemandSet)
+                        mapRawClinicToItem(c, doctorsMap, servicesMap, hoursMap, photosMap, inDemandRankMap)
                     );
                 }
             }
@@ -996,6 +994,34 @@ export default function FindClinicsPage() {
         openTodayOnly,
         sortBy,
     ]);
+
+    const topInDemandDoctors = useMemo(() => {
+        const seen = new Set<string>();
+        const ranked: Array<{
+            doctor: ClinicDoctorItem;
+            clinic: ClinicItem;
+            rank: number;
+            isConcernMatch: boolean;
+        }> = [];
+
+        for (const clinic of dbClinics) {
+            for (const doc of clinic.doctors || []) {
+                const docId = String(doc.doctor_id || doc.id || "");
+                if (!docId || !doc.isInDemand || doc.inDemandRank == null || seen.has(docId)) {
+                    continue;
+                }
+                seen.add(docId);
+                ranked.push({
+                    doctor: doc,
+                    clinic,
+                    rank: doc.inDemandRank,
+                    isConcernMatch: aiCondition ? doctorMatchesConcern(doc, aiCondition) : false,
+                });
+            }
+        }
+
+        return ranked.sort((a, b) => a.rank - b.rank);
+    }, [dbClinics, aiCondition]);
 
     const mapMarkers = useMemo(() => {
         return processedClinics.filter(
@@ -1266,14 +1292,20 @@ export default function FindClinicsPage() {
                                     </h4>
                                     {selectedClinic.doctors.length > 0 ? (
                                         <div className="space-y-2">
-                                            {(aiCondition
-                                                ? [...selectedClinic.doctors].sort((a, b) => {
-                                                    const aMatch = doctorMatchesConcern(a, aiCondition) ? 1 : 0;
-                                                    const bMatch = doctorMatchesConcern(b, aiCondition) ? 1 : 0;
-                                                    return bMatch - aMatch;
+                                            {([...selectedClinic.doctors]
+                                                .map((doc, idx) => ({ doc, idx }))
+                                                .sort((a, b) => {
+                                                    if (aiCondition) {
+                                                        const aMatch = doctorMatchesConcern(a.doc, aiCondition) ? 1 : 0;
+                                                        const bMatch = doctorMatchesConcern(b.doc, aiCondition) ? 1 : 0;
+                                                        if (bMatch !== aMatch) return bMatch - aMatch;
+                                                    }
+                                                    const aRank = a.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+                                                    const bRank = b.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+                                                    if (aRank !== bRank) return aRank - bRank;
+                                                    return a.idx - b.idx;
                                                 })
-                                                : selectedClinic.doctors
-                                            ).map((doc, idx) => {
+                                            ).map(({ doc }, idx) => {
                                                 const isConcernMatch = aiCondition ? doctorMatchesConcern(doc, aiCondition) : false;
                                                 return (
                                                     <div key={idx} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-gray-50 border border-gray-100">
@@ -1903,6 +1935,82 @@ export default function FindClinicsPage() {
 
                 {/* Body / Clean Minimal Clinic Cards List (NO SHADOWS) */}
                 <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3">
+                    {!loading && activeTab === "all" && topInDemandDoctors.length > 0 && (
+                        <section
+                            aria-label="Top Dermatologists — Most Chosen"
+                            className="bg-amber-50/50 border border-amber-200/80 rounded-xl p-3 space-y-2.5"
+                        >
+                            <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                    <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    <h2 className="text-xs font-bold text-gray-900 truncate">
+                                        Top Dermatologists · Most Chosen
+                                    </h2>
+                                </div>
+                                <span className="text-[10px] font-medium text-amber-800 shrink-0">
+                                    Last 90 days
+                                </span>
+                            </div>
+
+                            <div className="space-y-2">
+                                {topInDemandDoctors.slice(0, 5).map(({ doctor, clinic, isConcernMatch }) => (
+                                    <div
+                                        key={String(doctor.doctor_id || doctor.id)}
+                                        className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-white border border-amber-100/90"
+                                    >
+                                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                            <DoctorAvatar
+                                                doctorId={doctor.id || doctor.doctor_id}
+                                                doctor={doctor}
+                                                name={doctor.name}
+                                                className="w-8 h-8 rounded-lg border border-gray-200 shrink-0 text-[11px] font-bold"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex items-center gap-1 flex-wrap">
+                                                    <span className="text-xs font-bold text-gray-900 truncate">
+                                                        {doctor.name}
+                                                    </span>
+                                                    <span
+                                                        title="Frequently chosen by patients in the last 90 days (verified paid consultations)"
+                                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0"
+                                                    >
+                                                        <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                                                        In Demand
+                                                    </span>
+                                                    {isConcernMatch && (
+                                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-magenta-50 text-magenta-700 border border-magenta-200 shrink-0">
+                                                            <Sparkles className="w-2.5 h-2.5 text-magenta-600" />
+                                                            Matches your concern
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="text-[10px] text-gray-500 truncate">
+                                                    {doctor.specialization} · {clinic.name}
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedDoctorForProfile(doctor)}
+                                                className="px-2 py-1 rounded-lg text-[10px] font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 border border-gray-200 transition-colors cursor-pointer"
+                                            >
+                                                Profile
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => goToAppointment(clinic.id)}
+                                                className="px-2 py-1 rounded-lg text-[10px] font-semibold text-white bg-magenta-600 hover:bg-magenta-700 transition-colors cursor-pointer"
+                                            >
+                                                Book
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </section>
+                    )}
+
                     {loading ? (
                         <div className="py-16 text-center">
                             <Loader2 className="w-7 h-7 text-magenta-500 animate-spin mx-auto mb-2" />
@@ -1983,9 +2091,20 @@ export default function FindClinicsPage() {
 
                                 {/* Attending Doctor */}
                                 {clinic.doctors.length > 0 && (() => {
-                                    const featuredDoctor = (aiCondition
-                                        ? clinic.doctors.find((d) => doctorMatchesConcern(d, aiCondition))
-                                        : null) || clinic.doctors[0];
+                                    const sortedClinicDocs = [...clinic.doctors]
+                                        .map((doc, idx) => ({ doc, idx }))
+                                        .sort((a, b) => {
+                                            if (aiCondition) {
+                                                const aMatch = doctorMatchesConcern(a.doc, aiCondition) ? 1 : 0;
+                                                const bMatch = doctorMatchesConcern(b.doc, aiCondition) ? 1 : 0;
+                                                if (bMatch !== aMatch) return bMatch - aMatch;
+                                            }
+                                            const aRank = a.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+                                            const bRank = b.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+                                            if (aRank !== bRank) return aRank - bRank;
+                                            return a.idx - b.idx;
+                                        });
+                                    const featuredDoctor = sortedClinicDocs[0].doc;
                                     const isConcernMatch = aiCondition ? doctorMatchesConcern(featuredDoctor, aiCondition) : false;
 
                                     return (
@@ -2186,6 +2305,29 @@ export default function FindClinicsPage() {
 
                             {/* Details Content */}
                             <div className="space-y-4">
+                                {(() => {
+                                    const profileMatch = aiCondition
+                                        ? evaluateDoctorConditionMatch(
+                                            {
+                                                specializations: selectedDoctorForProfile.specializations,
+                                                specialization: selectedDoctorForProfile.specialization,
+                                                subspecialty: selectedDoctorForProfile.subspecialty,
+                                            },
+                                            aiCondition
+                                        )
+                                        : null;
+                                    if (!profileMatch?.isRecommended || !profileMatch.reason) return null;
+                                    return (
+                                        <div className="p-3 rounded-xl bg-magenta-50/70 border border-magenta-200/70 space-y-1">
+                                            <p className="text-[11px] font-semibold text-magenta-900">
+                                                {profileMatch.reason}
+                                            </p>
+                                            <p className="text-[10px] text-magenta-800/80 leading-relaxed">
+                                                {PRELIMINARY_RECOMMENDATION_DISCLAIMER}
+                                            </p>
+                                        </div>
+                                    );
+                                })()}
                                 {selectedDoctorForProfile.years_of_experience != null && (
                                     <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
                                         <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400 block mb-1 flex items-center gap-1.5">

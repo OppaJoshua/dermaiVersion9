@@ -149,6 +149,7 @@ export type ClinicDoctorItem = {
   certifications?: string | null;
   affiliations?: string | null;
   isInDemand?: boolean;
+  inDemandRank?: number | null;
 };
 
 export function parseDoctorDutyDays(rawDays: any, rawSchedule?: any): string[] {
@@ -820,6 +821,9 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
       .sort((a, b) => {
         const recDiff = Number(b.recommendation.isRecommended) - Number(a.recommendation.isRecommended);
         if (recDiff !== 0) return recDiff;
+        const aRank = a.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+        const bRank = b.doc.inDemandRank ?? Number.POSITIVE_INFINITY;
+        if (aRank !== bRank) return aRank - bRank;
         const demandDiff = Number(Boolean(b.doc.isInDemand)) - Number(Boolean(a.doc.isInDemand));
         if (demandDiff !== 0) return demandDiff;
         return a.index - b.index;
@@ -1970,14 +1974,19 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
           // Isolated fail-safe: booking continues normally without optional doctor background fields
         }
 
-        // Trusted server-side In-Demand Doctor RPC (isolated fail-safe — never count appointments in browser)
-        const inDemandDoctorIds = new Set<string>();
+        // Trusted server-side In-Demand Doctor RPC (isolated fail-safe — preserves RPC popularity rank order)
+        const inDemandDoctorRankMap = new Map<string, number>();
         try {
           const { data: inDemandRows, error: inDemandErr } = await supabase.rpc("get_in_demand_doctor_ids");
           if (!inDemandErr && Array.isArray(inDemandRows)) {
             inDemandRows.forEach((row: any) => {
               const dId = typeof row === "string" ? row : row?.doctor_id;
-              if (dId) inDemandDoctorIds.add(String(dId));
+              if (dId) {
+                const key = String(dId);
+                if (!inDemandDoctorRankMap.has(key)) {
+                  inDemandDoctorRankMap.set(key, inDemandDoctorRankMap.size);
+                }
+              }
             });
           }
         } catch {
@@ -2112,7 +2121,8 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
               education: publicProfile ? publicProfile.education : null,
               certifications: publicProfile ? publicProfile.certifications : null,
               affiliations: publicProfile ? publicProfile.affiliations : null,
-              isInDemand: inDemandDoctorIds.has(resolvedDocId),
+              isInDemand: inDemandDoctorRankMap.has(resolvedDocId),
+              inDemandRank: inDemandDoctorRankMap.get(resolvedDocId) ?? null,
             };
           });
 
@@ -4648,7 +4658,7 @@ export default function AppointmentPage({ defaultType: _defaultType }: {
                                                       )}
                                                       {doc.isInDemand && (
                                                         <span
-                                                          title="Based on verified paid consultations in the last 90 days"
+                                                          title="Frequently chosen by patients in the last 90 days (verified paid consultations)"
                                                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0"
                                                         >
                                                           <Sparkles className="w-2.5 h-2.5 text-amber-500" />
